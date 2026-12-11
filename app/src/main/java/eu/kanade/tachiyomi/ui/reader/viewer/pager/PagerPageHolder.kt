@@ -3,13 +3,17 @@ package eu.kanade.tachiyomi.ui.reader.viewer.pager
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.TextView
 import androidx.annotation.ColorInt
+import androidx.core.graphics.createBitmap
 import androidx.core.view.isVisible
 import eu.kanade.presentation.util.formattedMessage
 import eu.kanade.tachiyomi.R
@@ -25,6 +29,7 @@ import eu.kanade.tachiyomi.ui.reader.viewer.ReaderProgressIndicator
 import eu.kanade.tachiyomi.ui.reader.viewer.activeEnhancementLabel
 import eu.kanade.tachiyomi.ui.reader.viewer.updateEnhancementStatus
 import eu.kanade.tachiyomi.ui.webview.WebViewActivity
+import eu.kanade.tachiyomi.util.system.GLUtil
 import eu.kanade.tachiyomi.util.waifu2x.ImageEnhancementCache
 import eu.kanade.tachiyomi.util.waifu2x.ImageEnhancer
 import eu.kanade.tachiyomi.widget.ViewPagerAdapter
@@ -52,6 +57,9 @@ import uy.kohesive.injekt.api.get
 import java.io.File
 import java.io.InputStream
 import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 /**
  * View of the ViewPager that contains a page of a chapter.
@@ -228,11 +236,24 @@ class PagerPageHolder(
 
         try {
             val (source, isAnimated, background) = withIOContext {
-                streamFn().buffered(16).use { source ->
+                // KMK -->
+                val primaryStream = if (readerPreferences.realCuganEnabled().get()) {
+                    currentDisplayStream(page) ?: streamFn()
+                } else {
+                    streamFn()
+                }
+                primaryStream.buffered(16).use { source ->
+                    // KMK <--
                     // SY -->
                     if (extraPage != null) {
-                        streamFn2?.invoke()
-                            ?.buffered(16)
+                        // KMK -->
+                        val secondaryStream = if (readerPreferences.realCuganEnabled().get()) {
+                            currentDisplayStream(extraPage!!) ?: streamFn2?.invoke()
+                        } else {
+                            streamFn2?.invoke()
+                        }
+                        secondaryStream?.buffered(16)
+                        // KMK <--
                     } else {
                         null
                     }.use { source2 ->
@@ -277,8 +298,16 @@ class PagerPageHolder(
                 }
                 removeErrorLayout()
                 // KMK -->
+                setTransitionTargetPage(page)
                 startExtraEnhancementWatcherIfNeeded()
                 startHalfStatusWatcherIfNeeded()
+                extraPage?.let { secondary ->
+                    if (secondary.status == Page.State.Ready &&
+                        ImageEnhancer.isFocusedTarget(secondary.index, secondary.enhancementKeySuffix)
+                    ) {
+                        ensureVisibleExtraPageEnhancement()
+                    }
+                }
                 // KMK <--
             }
         } catch (e: Throwable) {
@@ -351,6 +380,9 @@ class PagerPageHolder(
 
         scope.launch { progressIndicator?.setProgress(96) }
         if (imageBitmap.height < imageBitmap.width) {
+            // KMK -->
+            imageBitmap.recycle()
+            // KMK <--
             imageSource2.close()
             page.fullPage = true
             splitDoublePages()
@@ -359,6 +391,9 @@ class PagerPageHolder(
 
         val imageBitmap2 = decodeImage(imageSource2)
         if (imageBitmap2 == null) {
+            // KMK -->
+            imageBitmap.recycle()
+            // KMK <--
             imageSource2.close()
             extraPage?.fullPage = true
             page.isolatedPage = true
@@ -369,6 +404,10 @@ class PagerPageHolder(
 
         scope.launch { progressIndicator?.setProgress(97) }
         if (imageBitmap2.height < imageBitmap2.width) {
+            // KMK -->
+            imageBitmap.recycle()
+            imageBitmap2.recycle()
+            // KMK <--
             imageSource2.close()
             extraPage?.fullPage = true
             page.isolatedPage = true
@@ -382,9 +421,20 @@ class PagerPageHolder(
         imageSource.close()
         imageSource2.close()
 
-        return ImageUtil.mergeBitmaps(imageBitmap, imageBitmap2, isLTR, centerMargin, viewer.config.pageCanvasColor) {
-            updateProgress(it)
+        // KMK -->
+        return try {
+            if (readerPreferences.realCuganEnabled().get() || imageBitmap.height != imageBitmap2.height) {
+                mergeNormalizedBitmaps(imageBitmap, imageBitmap2, isLTR, centerMargin, viewer.config.pageCanvasColor)
+            } else {
+                ImageUtil.mergeBitmaps(imageBitmap, imageBitmap2, isLTR, centerMargin, viewer.config.pageCanvasColor) {
+                    updateProgress(it)
+                }
+            }
+        } finally {
+            if (!imageBitmap.isRecycled) imageBitmap.recycle()
+            if (!imageBitmap2.isRecycled) imageBitmap2.recycle()
         }
+        // KMK <--
     }
 
     private fun handleWideImage(imageSource: BufferedSource): BufferedSource {
@@ -711,7 +761,67 @@ class PagerPageHolder(
         } ?: return
         withUIContext {
             setTransitionTargetPage(secondaryPage)
-            setProcessedSource(rendered.first, transformedSource = rendered.second, forceRefresh = true)
+            try {
+                setProcessedSource(rendered.first, transformedSource = rendered.second, forceRefresh = true)
+            } finally {
+                setTransitionTargetPage(page)
+            }
+        }
+    }
+
+    private fun mergeNormalizedBitmaps(
+        first: Bitmap,
+        second: Bitmap,
+        isLTR: Boolean,
+        centerMargin: Int,
+        @ColorInt background: Int,
+    ): BufferedSource {
+        val maxHeight = max(first.height, second.height).coerceAtLeast(1)
+        val scaledFirstW = (first.width.toDouble() * maxHeight / first.height.coerceAtLeast(1))
+            .roundToInt()
+            .coerceAtLeast(1)
+        val scaledSecondW = (second.width.toDouble() * maxHeight / second.height.coerceAtLeast(1))
+            .roundToInt()
+            .coerceAtLeast(1)
+        val rawTotalW = scaledFirstW + scaledSecondW + centerMargin
+
+        val maxDim = GLUtil.DEVICE_TEXTURE_LIMIT.coerceAtMost(8192)
+        val dimScale = min(1.0, min(maxDim.toDouble() / rawTotalW, maxDim.toDouble() / maxHeight))
+        val maxPixels = 28_000_000.0
+        val pixelScale = if (rawTotalW.toDouble() * maxHeight * dimScale * dimScale > maxPixels) {
+            sqrt(maxPixels / (rawTotalW.toDouble() * maxHeight))
+        } else {
+            dimScale
+        }
+        val finalScale = min(dimScale, pixelScale)
+
+        val outHeight = (maxHeight * finalScale).roundToInt().coerceAtLeast(1)
+        val outFirstW = (scaledFirstW * finalScale).roundToInt().coerceAtLeast(1)
+        val outSecondW = (scaledSecondW * finalScale).roundToInt().coerceAtLeast(1)
+        val outMargin = (centerMargin * finalScale).roundToInt().coerceAtLeast(0)
+        val outTotalW = outFirstW + outSecondW + outMargin
+
+        val result = createBitmap(outTotalW, outHeight)
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG).apply {
+            isFilterBitmap = true
+            isDither = true
+        }
+        return try {
+            val canvas = Canvas(result)
+            canvas.drawColor(background)
+            val firstLeft = if (isLTR) 0 else outSecondW + outMargin
+            val secondLeft = if (isLTR) outFirstW + outMargin else 0
+            canvas.drawBitmap(first, null, Rect(firstLeft, 0, firstLeft + outFirstW, outHeight), paint)
+            updateProgress(98)
+            canvas.drawBitmap(second, null, Rect(secondLeft, 0, secondLeft + outSecondW, outHeight), paint)
+            updateProgress(99)
+
+            val output = Buffer()
+            result.compress(Bitmap.CompressFormat.JPEG, 95, output.outputStream())
+            updateProgress(100)
+            output
+        } finally {
+            result.recycle()
         }
     }
 
