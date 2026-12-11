@@ -3,6 +3,9 @@ import mihon.gradle.getBuildTime
 import mihon.gradle.getLatestCommitCount
 import mihon.gradle.getLatestCommitSha
 import mihon.gradle.tasks.ReplaceShortcutsPlaceholderTask
+import org.gradle.api.tasks.Sync
+import java.security.MessageDigest
+import java.util.Properties
 
 plugins {
     alias(mihonx.plugins.android.application)
@@ -24,6 +27,126 @@ if (Config.includeTelemetry) {
     }
 }
 
+// KMK -->
+val localProperties = Properties().apply {
+    val file = layout.settingsDirectory.file("local.properties").asFile
+    if (file.exists()) {
+        file.inputStream().use(::load)
+    }
+}
+
+val bundledNcnnSdkDir = layout.settingsDirectory.dir("third_party/ncnn-20260113-android-vulkan").asFile
+val isBundleBuild = gradle.startParameter.taskNames.any { it.contains("bundle", ignoreCase = true) }
+
+val ncnnSdkDir = providers.gradleProperty("ncnnSdkDir").orNull
+    ?: localProperties.getProperty("ncnn.sdk.dir")
+    ?: System.getenv("NCNN_SDK_DIR")
+    ?: bundledNcnnSdkDir.takeIf { it.exists() }?.absolutePath
+
+val qnnSdkDir = providers.gradleProperty("qnnSdkDir").orNull
+    ?: localProperties.getProperty("qnn.sdk.dir")
+    ?: System.getenv("QNN_SDK_ROOT")
+
+val qnnDlcDir = providers.gradleProperty("qnnDlcDir").orNull
+    ?: localProperties.getProperty("qnn.dlc.dir")
+    ?: System.getenv("QNN_DLC_DIR")
+
+val qnnSdkRoot = qnnSdkDir?.takeIf { it.isNotBlank() }?.let { layout.settingsDirectory.file(it).asFile }
+val qnnDlcRoot = qnnDlcDir?.takeIf { it.isNotBlank() }?.let { layout.settingsDirectory.file(it).asFile }
+val qnnW8a8DlcDir = providers.gradleProperty("qnnW8a8DlcDir").orNull
+    ?: localProperties.getProperty("qnn.w8a8.dlc.dir")
+    ?: System.getenv("QNN_W8A8_DLC_DIR")
+val qnnW8a8DlcRoot = qnnW8a8DlcDir?.let { layout.settingsDirectory.file(it).asFile }
+    ?: qnnDlcRoot?.resolve("../dlc-w8a8")
+val qnnW8a8ModelNames = listOf("realesrgan-animevideov3-x2")
+val generatedQnnAssetsDir = layout.buildDirectory.dir("generated/qnnAssets")
+val generatedQnnJniLibsDir = layout.buildDirectory.dir("generated/qnnJniLibs")
+val qnnModelNames = listOf(
+    "realesrgan-animevideov3-x2",
+    "realesrgan-general-x4v3-x2",
+    "realcugan-se-x2-no-denoise",
+    "realcugan-se-x2-denoise1x",
+    "realcugan-se-x2-denoise2x",
+    "realcugan-se-x2-denoise3x",
+    "realcugan-se-x2-conservative",
+    "realcugan-pro-x2-no-denoise",
+    "realcugan-pro-x2-denoise3x",
+    "realcugan-pro-x2-conservative",
+    "realcugan-pro-x3-no-denoise",
+    "realcugan-pro-x3-denoise3x",
+    "realcugan-pro-x3-conservative",
+    "span-nomosuni-x2",
+    "w2xex-photo-small-x2",
+)
+val stageQnnModels = qnnDlcRoot?.let { dlcRoot ->
+    val modelFiles = qnnModelNames.associateWith { dlcRoot.resolve("$it.dlc") } +
+        qnnW8a8ModelNames.associate { model ->
+            "$model-w8a8" to requireNotNull(qnnW8a8DlcRoot).resolve("$model-w8a8.dlc")
+        }
+    tasks.register<Sync>("stageQnnModels") {
+        modelFiles.forEach { (_, source) ->
+            from(source) { into("qnn-models") }
+        }
+        into(generatedQnnAssetsDir)
+        doFirst {
+            val missingFiles = modelFiles.filterValues { !it.isFile }.keys
+            check(missingFiles.isEmpty()) {
+                "QNN FP16/W8A8 DLC inputs are incomplete: ${missingFiles.joinToString()}"
+            }
+        }
+        doLast {
+            val entries = modelFiles.entries.joinToString(",\n") { (model, source) ->
+                val digest = MessageDigest.getInstance("SHA-256")
+                    .digest(source.readBytes())
+                    .joinToString("") { "%02x".format(it) }
+                "  \"$model\": \"$digest\""
+            }
+            destinationDir.resolve("qnn-models/manifest.json").writeText("{\n$entries\n}\n")
+        }
+    }
+}
+val mediaTekTfliteDir = providers.gradleProperty("mediatekTfliteDir").orNull
+    ?: localProperties.getProperty("mediatek.tflite.dir")
+    ?: System.getenv("MEDIATEK_TFLITE_DIR")
+val generatedMediaTekAssetsDir = layout.buildDirectory.dir("generated/mediatekAssets")
+val stageMediaTekModels = mediaTekTfliteDir?.takeIf { it.isNotBlank() }?.let { path ->
+    val root = layout.settingsDirectory.file(path).asFile
+    val models = qnnModelNames
+    tasks.register<Sync>("stageMediaTekModels") {
+        models.forEach { model ->
+            from(root.resolve("$model.tflite")) { into("litert-models") }
+        }
+        into(generatedMediaTekAssetsDir)
+        doFirst {
+            val missing = models.filterNot { root.resolve("$it.tflite").isFile }
+            check(missing.isEmpty()) { "MediaTek FP16 models are incomplete: ${missing.joinToString()}" }
+        }
+        doLast {
+            val entries = models.joinToString(",\n") { model ->
+                val hash = MessageDigest.getInstance("SHA-256").digest(root.resolve("$model.tflite").readBytes())
+                    .joinToString("") { "%02x".format(it) }
+                "  \"$model\": \"$hash\""
+            }
+            destinationDir.resolve("litert-models/manifest.json").writeText("{\n$entries\n}\n")
+        }
+    }
+}
+val stageQnnDlcRuntime = qnnSdkRoot?.let { sdkRoot ->
+    val libraries = listOf("libQnnModelDlc.so")
+    tasks.register<Sync>("stageQnnDlcRuntime") {
+        libraries.forEach { from(sdkRoot.resolve("lib/aarch64-android/$it")) }
+        into(generatedQnnJniLibsDir.map { it.dir("arm64-v8a") })
+        doFirst {
+            libraries.forEach { library ->
+                check(sdkRoot.resolve("lib/aarch64-android/$library").isFile) {
+                    "QNN DLC runtime not found: $library"
+                }
+            }
+        }
+    }
+}
+// KMK <--
+
 android {
     namespace = "eu.kanade.tachiyomi"
 
@@ -40,6 +163,19 @@ android {
         buildConfigField("boolean", "UPDATER_ENABLED", "${Config.enableUpdater}")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        // KMK -->
+        externalNativeBuild {
+            cmake {
+                if (!ncnnSdkDir.isNullOrBlank()) {
+                    arguments += "-DNCNN_SDK_DIR=$ncnnSdkDir"
+                }
+                if (qnnSdkRoot != null) {
+                    arguments += "-DQNN_SDK_DIR=${qnnSdkRoot.absolutePath}"
+                }
+            }
+        }
+        // KMK <--
     }
 
     buildTypes {
@@ -104,14 +240,25 @@ android {
     sourceSets {
         // KMK -->
         getByName("preview").res.directories.add("src/beta/res")
+        if (stageMediaTekModels != null) {
+            getByName("main").assets.directories.add(generatedMediaTekAssetsDir.get().asFile.path)
+        }
+        if (stageQnnModels != null) {
+            getByName("main").assets.directories.add(generatedQnnAssetsDir.get().asFile.path)
+        }
+        if (stageQnnDlcRuntime != null) {
+            getByName("main").jniLibs.directories.add(generatedQnnJniLibsDir.get().asFile.path)
+        }
         // KMK <--
         getByName("benchmark").res.directories.add("src/debug/res")
     }
 
     splits {
         abi {
-            isEnable = true
-            isUniversalApk = true
+            // KMK -->
+            isEnable = !isBundleBuild
+            isUniversalApk = !isBundleBuild
+            // KMK <--
             reset()
             include("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
         }
@@ -119,6 +266,17 @@ android {
 
     packaging {
         jniLibs {
+            // KMK -->
+            useLegacyPackaging = true
+            excludes += listOf(
+                "**/libQnnDsp.so",
+                "**/libQnnDspV66Skel.so",
+                "**/libQnnDspV66Stub.so",
+                "**/libQnnGpu.so",
+                "**/libQnnHtpV68Skel.so",
+                "**/libQnnHtpV68Stub.so",
+            )
+            // KMK <--
             keepDebugSymbols += listOf(
                 "libandroidx.graphics.path",
                 "libarchive-jni",
@@ -157,11 +315,44 @@ android {
         aidl = true
     }
 
+    // KMK -->
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
+    // KMK <--
+
     lint {
         abortOnError = false
         checkReleaseBuilds = false
     }
 }
+
+// KMK -->
+if (stageMediaTekModels != null) {
+    tasks.matching { it.name.startsWith("merge") && it.name.endsWith("Assets") }.configureEach {
+        dependsOn(stageMediaTekModels)
+    }
+}
+
+if (stageQnnModels != null) {
+    tasks.configureEach {
+        if (name.startsWith("merge") && name.endsWith("Assets")) {
+            dependsOn(stageQnnModels)
+        }
+    }
+}
+
+if (stageQnnDlcRuntime != null) {
+    tasks.configureEach {
+        if (name.startsWith("merge") && name.endsWith("JniLibFolders")) {
+            dependsOn(stageQnnDlcRuntime)
+        }
+    }
+}
+// KMK <--
 
 kotlin {
     compilerOptions {
@@ -300,6 +491,10 @@ dependencies {
     implementation(libs.haze)
     implementation(libs.composeColorPicker)
     implementation(projects.flagkit)
+    // Image upscaling NPU runtimes
+    implementation("com.qualcomm.qti:qnn-runtime:2.49.0")
+    implementation("com.google.ai.edge.litert:litert:2.3.0")
+    implementation("com.google.ai.edge.litert:litert-npu-runtime-mediatek:2.3.0")
     // KMK <--
 
     // Logging
