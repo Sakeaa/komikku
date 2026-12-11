@@ -10,6 +10,9 @@ import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.ui.reader.model.ReaderChapter
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
+import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
+import eu.kanade.tachiyomi.ui.reader.setting.realCuganEnabled
+import eu.kanade.tachiyomi.util.waifu2x.ImageEnhancer
 import mihon.core.archive.archiveReader
 import tachiyomi.domain.manga.model.Manga
 import uy.kohesive.injekt.injectLazy
@@ -26,6 +29,9 @@ internal class DownloadPageLoader(
 ) : PageLoader() {
 
     private val context: Application by injectLazy()
+    // KMK -->
+    private val readerPreferences: ReaderPreferences by injectLazy()
+    // KMK <--
 
     private var archivePageLoader: ArchivePageLoader? = null
 
@@ -72,5 +78,10 @@ internal class DownloadPageLoader(
 
     override suspend fun loadPage(page: ReaderPage) {
         archivePageLoader?.loadPage(page)
+        // KMK -->
+        if (readerPreferences.realCuganEnabled().get()) {
+            ImageEnhancer.enhance(context, page)
+        }
+        // KMK <--
     }
 }

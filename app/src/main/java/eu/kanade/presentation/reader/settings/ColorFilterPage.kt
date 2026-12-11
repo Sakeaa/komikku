@@ -121,6 +121,10 @@ internal fun ColorFilterPage(screenModel: ReaderSettingsScreenModel) {
         label = stringResource(MR.strings.pref_inverted_colors),
         pref = screenModel.preferences.invertedColors,
     )
+
+    // KMK -->
+    ImageEnhancementSection(screenModel.preferences)
+    // KMK <--
 }
 
 private fun getColorValue(currentColor: Int, color: Int, mask: Long, bitShift: Int): Int {

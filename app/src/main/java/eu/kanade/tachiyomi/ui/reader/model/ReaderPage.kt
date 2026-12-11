@@ -25,4 +25,11 @@ open class ReaderPage(
             field = value
             if (value) shiftedPage = false
         }
+
+    // KMK -->
+    open val enhancementKeySuffix: String
+        get() = ""
+
+    var enhancementStream: (() -> InputStream)? = null
+    // KMK <--
 }

@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.data.coil
 
 import android.app.Application
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import coil3.ImageLoader
 import coil3.asImage
 import coil3.decode.DecodeResult
@@ -12,6 +13,7 @@ import coil3.fetch.SourceFetchResult
 import coil3.request.Options
 import coil3.request.bitmapConfig
 import com.hippo.unifile.UniFile
+import eu.kanade.tachiyomi.util.waifu2x.ImageEnhancementProcessor
 import mihon.core.archive.CbzCrypto
 import mihon.core.archive.CbzCrypto.getCoverStream
 import mihon.core.archive.archiveReader
@@ -29,6 +31,26 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
     private val context = Injekt.get<Application>()
 
     override suspend fun decode(): DecodeResult {
+        // KMK -->
+        ImageEnhancementProcessor.decodeCached(options)?.let { cachedBitmap ->
+            var resultBitmap = cachedBitmap
+            if (
+                options.bitmapConfig == Bitmap.Config.HARDWARE &&
+                ImageUtil.canUseHardwareBitmap(resultBitmap)
+            ) {
+                val hwBitmap = resultBitmap.copy(Bitmap.Config.HARDWARE, false)
+                if (hwBitmap != null) {
+                    resultBitmap.recycle()
+                    resultBitmap = hwBitmap
+                }
+            }
+            return DecodeResult(
+                image = resultBitmap.asImage(),
+                isSampled = false,
+            )
+        }
+        val decodeAtSourceResolution = ImageEnhancementProcessor.shouldDecodeAtSourceResolution(options)
+        // KMK <--
         // SY -->
         var coverStream: BufferedInputStream? = null
         if (resources.sourceOrNull()?.peek()?.use { CbzCrypto.detectCoverImageArchive(it.inputStream()) } == true) {
@@ -38,33 +60,84 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
                     ?.getCoverStream()
             }
         }
-        val decoder = resources.sourceOrNull()?.use {
-            coverStream.use { coverStream ->
-                ImageDecoder.newInstance(coverStream ?: it.inputStream(), options.cropBorders, displayProfile)
+        // KMK -->
+        var sampleSize = 1
+        var bitmap: Bitmap? = resources.sourceOrNull()?.use { source ->
+            val decoder = coverStream.use { cover ->
+                ImageDecoder.newInstance(
+                    cover ?: if (options.enhanced) source.peek().inputStream() else source.inputStream(),
+                    options.cropBorders,
+                    displayProfile,
+                )
             }
+            var decoded: Bitmap? = if (decoder != null && decoder.width > 0 && decoder.height > 0) {
+                try {
+                    val srcWidth = decoder.width
+                    val srcHeight = decoder.height
+
+                    val dstWidth = options.size.widthPx(options.scale) { srcWidth }
+                    val dstHeight = options.size.heightPx(options.scale) { srcHeight }
+
+                    sampleSize = if (decodeAtSourceResolution) {
+                        1
+                    } else {
+                        DecodeUtils.calculateInSampleSize(
+                            srcWidth = srcWidth,
+                            srcHeight = srcHeight,
+                            dstWidth = dstWidth,
+                            dstHeight = dstHeight,
+                            scale = options.scale,
+                        )
+                    }
+
+                    decoder.decode(sampleSize = sampleSize)
+                } finally {
+                    decoder.recycle()
+                }
+            } else {
+                decoder?.recycle()
+                null
+            }
+
+            if (decoded == null && options.enhanced) {
+                val byteBuf = source.peek().readByteArray()
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(byteBuf, 0, byteBuf.size, bounds)
+                if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                    val dstWidth = options.size.widthPx(options.scale) { bounds.outWidth }
+                    val dstHeight = options.size.heightPx(options.scale) { bounds.outHeight }
+                    sampleSize = if (decodeAtSourceResolution) {
+                        1
+                    } else {
+                        DecodeUtils.calculateInSampleSize(
+                            srcWidth = bounds.outWidth,
+                            srcHeight = bounds.outHeight,
+                            dstWidth = dstWidth,
+                            dstHeight = dstHeight,
+                            scale = options.scale,
+                        )
+                    }
+                    val decodeOpts = BitmapFactory.Options().apply {
+                        inSampleSize = sampleSize
+                        inPreferredConfig = if (options.bitmapConfig == Bitmap.Config.HARDWARE) {
+                            Bitmap.Config.ARGB_8888
+                        } else {
+                            options.bitmapConfig
+                        }
+                    }
+                    decoded = BitmapFactory.decodeByteArray(byteBuf, 0, byteBuf.size, decodeOpts)
+                }
+            }
+            decoded
         }
         // SY <--
 
-        check(decoder != null && decoder.width > 0 && decoder.height > 0) { "Failed to initialize decoder" }
-
-        val srcWidth = decoder.width
-        val srcHeight = decoder.height
-
-        val dstWidth = options.size.widthPx(options.scale) { srcWidth }
-        val dstHeight = options.size.heightPx(options.scale) { srcHeight }
-
-        val sampleSize = DecodeUtils.calculateInSampleSize(
-            srcWidth = srcWidth,
-            srcHeight = srcHeight,
-            dstWidth = dstWidth,
-            dstHeight = dstHeight,
-            scale = options.scale,
-        )
-
-        var bitmap = decoder.decode(sampleSize = sampleSize)
-        decoder.recycle()
-
         check(bitmap != null) { "Failed to decode image" }
+
+        if (options.enhanced) {
+            bitmap = ImageEnhancementProcessor.enhanceIfNeeded(bitmap, options)
+        }
+        // KMK <--
 
         if (
             options.bitmapConfig == Bitmap.Config.HARDWARE &&
@@ -86,7 +159,7 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
     class Factory : Decoder.Factory {
 
         override fun create(result: SourceFetchResult, options: Options, imageLoader: ImageLoader): Decoder? {
-            return if (options.customDecoder || isApplicable(result.source.source())) {
+            return if (options.customDecoder || /* KMK --> */ options.enhanced || /* KMK <-- */ isApplicable(result.source.source())) {
                 TachiyomiImageDecoder(result.source, options)
             } else {
                 null

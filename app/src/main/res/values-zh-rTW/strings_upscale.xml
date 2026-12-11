@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="reader_image_enhancement">影像增強</string>
+    <string name="reader_image_enhancement_toast">影像增強%1$s</string>
+    <string name="reader_processing_backend">處理路線</string>
+    <string name="reader_backend_vulkan">Vulkan GPU</string>
+    <string name="reader_backend_qualcomm_npu">Qualcomm NPU</string>
+    <string name="reader_backend_mediatek_npu">MediaTek NPU</string>
+    <string name="reader_npu_model_preparing">正在為 NPU 準備此模型，你可以繼續閱讀。</string>
+    <string name="reader_npu_model_ready">NPU 模型已就緒，已儲存供後續使用。</string>
+    <string name="reader_npu_model_failed">此模型的 NPU 準備失敗，將顯示原圖。</string>
+    <string name="reader_npu_model_requires_fp16">目前模型需要 FP16，但此裝置不支援。請選擇 Real-ESRGAN Anime 的 INT8 模式，或使用 Vulkan。</string>
+    <string name="reader_model">模型</string>
+    <string name="reader_model_style">模型風格</string>
+    <string name="reader_denoise_level">降噪等級</string>
+    <string name="reader_scale_factor">放大倍率</string>
+    <string name="reader_scale_fixed_2x">2x（固定）</string>
+    <string name="reader_preload_pages">處理預載量</string>
+    <string name="reader_preload_pages_value">%1$d頁</string>
+    <string name="reader_gpu_performance_mode">GPU 效能檔位</string>
+    <string name="reader_gpu_performance_high">效能 90%</string>
+    <string name="reader_gpu_performance_balanced">平衡 50%</string>
+    <string name="reader_gpu_performance_power_saving">省電 30%</string>
+    <string name="reader_tile_size">分塊大小</string>
+    <string name="reader_precision">精度</string>
+    <string name="reader_precision_fp16">FP16</string>
+    <string name="reader_precision_fp32">FP32</string>
+    <string name="reader_precision_int8">INT8</string>
+    <string name="reader_precision_bf16">BF16</string>
+    <string name="reader_fp16_arithmetic">FP16 半精度運算</string>
+    <string name="reader_processing_resolution">最大處理解析度</string>
+    <string name="reader_max_resolution">最大解析度</string>
+    <string name="reader_resolution_width">寬度（0 不限）</string>
+    <string name="reader_resolution_height">高度（0 不限）</string>
+    <string name="reader_show_processing_status">在左下角顯示處理狀態</string>
+    <string name="reader_none">無</string>
+    <string name="reader_conservative">保守</string>
+    <string name="reader_status_raw">原圖</string>
+    <string name="reader_status_processed">已完成</string>
+    <string name="reader_status_preparing">準備增強模型中...</string>
+    <string name="reader_status_processing">處理中</string>
+    <string name="reader_status_queued">排隊中</string>
+    <string name="reader_status_finishing">即將完成...</string>
+    <string name="reader_status_enhancing">增強中</string>
+    <string name="reader_status_enhancing_progress">增強中... %1$d%%</string>
+</resources>

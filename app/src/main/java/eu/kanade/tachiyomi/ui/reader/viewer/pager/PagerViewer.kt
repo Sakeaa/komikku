@@ -21,6 +21,7 @@ import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
 import eu.kanade.tachiyomi.ui.reader.model.ViewerChapters
 import eu.kanade.tachiyomi.ui.reader.viewer.Viewer
 import eu.kanade.tachiyomi.ui.reader.viewer.ViewerNavigation.NavigationRegion
+import eu.kanade.tachiyomi.util.waifu2x.ImageEnhancer
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import tachiyomi.core.common.util.system.logcat
@@ -169,6 +170,9 @@ abstract class PagerViewer(
 
     override fun destroy() {
         super.destroy()
+        // KMK -->
+        ImageEnhancer.cancelAll("pager viewer destroyed")
+        // KMK <--
         scope.cancel()
     }
 
@@ -425,6 +429,9 @@ abstract class PagerViewer(
         adapter.refresh()
         pager.adapter = adapter
         pager.setCurrentItem(currentItem, false)
+        // KMK -->
+        onPageChange(currentItem)
+        // KMK <--
     }
 
     /**

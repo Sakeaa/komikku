@@ -3,6 +3,7 @@ package eu.kanade.presentation.reader.appbars
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AutoFixHigh
 import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.FormatListNumbered
 import androidx.compose.material.icons.outlined.Public
@@ -24,6 +25,7 @@ import kotlinx.collections.immutable.ImmutableSet
 import tachiyomi.i18n.MR
 import tachiyomi.i18n.sy.SYMR
 import tachiyomi.presentation.core.i18n.stringResource
+import androidx.compose.ui.res.stringResource as androidStringResource
 
 @Composable
 fun ReaderBottomBar(
@@ -36,6 +38,10 @@ fun ReaderBottomBar(
     onClickOrientation: () -> Unit,
     cropEnabled: Boolean,
     onClickCropBorder: () -> Unit,
+    // KMK -->
+    imageEnhancementEnabled: Boolean,
+    onClickImageEnhancement: () -> Unit,
+    // KMK <--
     onClickSettings: () -> Unit,
     // SY -->
     currentReadingMode: ReadingMode,
@@ -178,6 +184,16 @@ fun ReaderBottomBar(
                 )
             }
         }
+
+        // KMK -->
+        IconButton(onClick = onClickImageEnhancement) {
+            Icon(
+                imageVector = Icons.Outlined.AutoFixHigh,
+                contentDescription = androidStringResource(R.string.reader_image_enhancement),
+                tint = if (imageEnhancementEnabled) iconColor else iconColor.copy(alpha = 0.45f),
+            )
+        }
+        // KMK <--
 
         IconButton(onClick = onClickSettings) {
             Icon(

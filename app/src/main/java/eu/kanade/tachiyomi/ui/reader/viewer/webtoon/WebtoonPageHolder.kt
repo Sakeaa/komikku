@@ -84,6 +84,10 @@ class WebtoonPageHolder(
      */
     private var loadJob: Job? = null
 
+    // KMK -->
+    private var lastSelectionSequence = -1
+    // KMK <--
+
     init {
         refreshLayoutParams()
 
@@ -97,10 +101,32 @@ class WebtoonPageHolder(
      */
     fun bind(page: ReaderPage) {
         this.page = page
+        // KMK -->
+        frame.pageIndex = page.index
+        frame.mangaId = viewer.activity.viewModel.manga?.id ?: -1L
+        frame.chapterId = page.chapter.chapter.id ?: -1L
+        frame.readerPage = page
+        frame.controlsCurrentPageSelection = false
+        lastSelectionSequence = -1
+        // KMK <--
         loadJob?.cancel()
         loadJob = scope.launch { loadPageAndProcessStatus() }
         refreshLayoutParams()
     }
+
+    // KMK -->
+    fun boundPage(): ReaderPage? = page
+
+    fun notifyPageSelected(selectionSequence: Int) {
+        if (lastSelectionSequence == selectionSequence) return
+        lastSelectionSequence = selectionSequence
+        frame.onPageSelected(true)
+    }
+
+    fun preloadEnhancement() {
+        frame.promoteEnhancementRequest(highPriority = true)
+    }
+    // KMK <--
 
     private fun refreshLayoutParams() {
         frame.layoutParams = FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
@@ -122,6 +148,9 @@ class WebtoonPageHolder(
         loadJob = null
 
         removeErrorLayout()
+        // KMK -->
+        lastSelectionSequence = -1
+        // KMK <--
         frame.recycle()
         progressIndicator.setProgress(0)
         progressContainer.isVisible = true
@@ -210,6 +239,9 @@ class WebtoonPageHolder(
                         (viewer.config.imageCropBorders && viewer.isContinuous) ||
                             (viewer.config.continuousCropBorders && !viewer.isContinuous),
                     ),
+                    // KMK -->
+                    streamFn,
+                    // KMK <--
                 )
                 removeErrorLayout()
             }

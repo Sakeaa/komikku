@@ -4,6 +4,11 @@ class InsertPage(val parent: ReaderPage) : ReaderPage(parent.index, parent.url, 
 
     override var chapter: ReaderChapter = parent.chapter
 
+    // KMK -->
+    override val enhancementKeySuffix: String
+        get() = "insert"
+    // KMK <--
+
     init {
         status = State.Ready
         stream = parent.stream

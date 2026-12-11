@@ -9,9 +9,11 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.animation.LinearInterpolator
 import androidx.annotation.ColorInt
 import androidx.core.app.ActivityCompat
+import androidx.core.view.children
 import androidx.core.view.doOnLayout
 import androidx.core.view.isGone
 import androidx.core.view.isVisible
+import androidx.core.view.postDelayed
 import androidx.recyclerview.widget.RecyclerView
 import androidx.recyclerview.widget.WebtoonLayoutManager
 import eu.kanade.tachiyomi.data.download.DownloadManager
@@ -20,8 +22,10 @@ import eu.kanade.tachiyomi.ui.reader.model.ChapterTransition
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
 import eu.kanade.tachiyomi.ui.reader.model.ViewerChapters
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
+import eu.kanade.tachiyomi.ui.reader.viewer.ReaderPageImageView
 import eu.kanade.tachiyomi.ui.reader.viewer.Viewer
 import eu.kanade.tachiyomi.ui.reader.viewer.ViewerNavigation.NavigationRegion
+import eu.kanade.tachiyomi.util.waifu2x.ImageEnhancer
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import tachiyomi.core.common.util.system.logcat
@@ -89,6 +93,10 @@ class WebtoonViewer(
      */
     /* [EXH] private */
     var currentPage: Any? = null
+
+    // KMK -->
+    private var pageSelectionSequence = 0
+    // KMK <--
 
     private val threshold: Int =
         // KMK -->
@@ -252,6 +260,9 @@ class WebtoonViewer(
      */
     override fun destroy() {
         super.destroy()
+        // KMK -->
+        ImageEnhancer.cancelAll("webtoon viewer destroyed")
+        // KMK <--
         scope.cancel()
     }
 
@@ -262,7 +273,16 @@ class WebtoonViewer(
     private fun onPageSelected(page: ReaderPage, allowPreload: Boolean) {
         val pages = page.chapter.pages ?: return
         logcat { "onPageSelected: ${page.number}/${pages.size}" }
+        // KMK -->
+        ReaderPageImageView.currentGlobalPageIndex = page.index
+        ImageEnhancer.reprioritizeAround(page.index, page.enhancementKeySuffix)
+        // KMK <--
         activity.onPageSelected(page)
+        // KMK -->
+        pageSelectionSequence++
+        dispatchPageSelectedToHolder(page, pageSelectionSequence)
+        preloadNextLogicalPage(page)
+        // KMK <--
 
         // Preload next chapter once we're within the last 5 pages of the current chapter
         val inPreloadRange = pages.size - page.number < 5
@@ -447,6 +467,40 @@ class WebtoonViewer(
             min(position + 3, adapter.itemCount - 1),
         )
     }
+
+    // KMK -->
+    private fun dispatchPageSelectedToHolder(page: ReaderPage, selectionSequence: Int) {
+        val notifyHolder = {
+            findAttachedHolderForPage(page)?.notifyPageSelected(selectionSequence)
+        }
+        notifyHolder()
+        recycler.post { notifyHolder() }
+        recycler.postDelayed(120) { notifyHolder() }
+        recycler.postDelayed(350) { notifyHolder() }
+    }
+
+    private fun preloadNextLogicalPage(page: ReaderPage) {
+        val startIndex = adapter.items.indexOf(page)
+        if (startIndex == -1) return
+        val nextPage = adapter.items
+            .drop(startIndex + 1)
+            .firstOrNull { it is ReaderPage } as? ReaderPage ?: return
+        val preloadHolder = {
+            findAttachedHolderForPage(nextPage)?.preloadEnhancement()
+        }
+        preloadHolder()
+        recycler.post { preloadHolder() }
+        recycler.postDelayed(120) { preloadHolder() }
+        recycler.postDelayed(350) { preloadHolder() }
+    }
+
+    private fun findAttachedHolderForPage(page: ReaderPage): WebtoonPageHolder? {
+        return recycler.findViewHolderForAdapterPosition(adapter.items.indexOf(page)) as? WebtoonPageHolder
+            ?: recycler.children
+                .mapNotNull { recycler.getChildViewHolder(it) as? WebtoonPageHolder }
+                .firstOrNull { holder -> holder.boundPage() == page }
+    }
+    // KMK <--
 }
 
 // Double the cache size to reduce rebinds/recycles incurred by the extra layout space on scroll direction changes

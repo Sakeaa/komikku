@@ -13,8 +13,16 @@ import tachiyomi.i18n.kmk.KMR
 import tachiyomi.i18n.sy.SYMR
 
 class ReaderPreferences(
-    preferenceStore: PreferenceStore,
+    // KMK -->
+    internal val preferenceStore: PreferenceStore,
+    // KMK <--
 ) {
+
+    // KMK -->
+    init {
+        normalizeImageEnhancementPreferences()
+    }
+    // KMK <--
 
     // region General
 

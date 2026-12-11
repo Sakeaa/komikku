@@ -1,23 +1,35 @@
 package eu.kanade.tachiyomi.ui.reader.viewer
 
+import android.animation.ValueAnimator
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.PointF
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.drawable.Animatable
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
+import android.os.Looper
 import android.util.AttributeSet
+import android.util.TypedValue
 import android.view.GestureDetector
+import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.TextView
 import androidx.annotation.AttrRes
 import androidx.annotation.CallSuper
 import androidx.annotation.StyleRes
 import androidx.appcompat.widget.AppCompatImageView
+import androidx.core.animation.doOnEnd
 import androidx.core.os.postDelayed
 import androidx.core.view.isVisible
+import androidx.interpolator.view.animation.FastOutSlowInInterpolator
 import coil3.BitmapImage
 import coil3.asDrawable
 import coil3.dispose
@@ -35,16 +47,44 @@ import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView.EASE_OUT_QU
 import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView.SCALE_TYPE_CENTER_INSIDE
 import com.github.chrisbanes.photoview.PhotoView
 import eu.kanade.domain.base.BasePreferences
+import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.data.coil.cropBorders
 import eu.kanade.tachiyomi.data.coil.customDecoder
+import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
+import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences.LandscapeZoomScaleType
+import eu.kanade.tachiyomi.ui.reader.setting.realCuganEnabled
+import eu.kanade.tachiyomi.ui.reader.setting.realCuganPreloadSize
+import eu.kanade.tachiyomi.ui.reader.setting.realCuganShowStatus
 import eu.kanade.tachiyomi.ui.reader.viewer.webtoon.WebtoonSubsamplingImageView
 import eu.kanade.tachiyomi.util.system.animatorDurationScale
 import eu.kanade.tachiyomi.util.view.isVisibleOnScreen
+import eu.kanade.tachiyomi.util.waifu2x.ImageEnhancementCache
+import eu.kanade.tachiyomi.util.waifu2x.ImageEnhancer
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.produceIn
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withTimeoutOrNull
+import logcat.LogPriority
+import okio.Buffer
 import okio.BufferedSource
+import tachiyomi.core.common.util.lang.launchIO
+import tachiyomi.core.common.util.lang.withUIContext
 import tachiyomi.core.common.util.system.ImageUtil
+import tachiyomi.core.common.util.system.logcat
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
+import uy.kohesive.injekt.injectLazy
+import java.io.File
+import java.io.InputStream
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.roundToInt
 
 /**
  * A wrapper view for showing page image.
@@ -70,6 +110,106 @@ open class ReaderPageImageView @JvmOverloads constructor(
 
     private var config: Config? = null
 
+    // KMK -->
+    private val viewScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val readerPreferences: ReaderPreferences by injectLazy()
+    private val enhancementStatusViews = mutableListOf<View>()
+
+    private val realCuganEnabled: Boolean
+        get() = readerPreferences.realCuganEnabled().get()
+
+    private val preloadSize: Int
+        get() = if (realCuganEnabled) readerPreferences.realCuganPreloadSize().get() else 4
+
+    private val realCuganShowStatus: Boolean
+        get() = readerPreferences.realCuganShowStatus().get()
+
+    private var isSettingProcessedImage = false
+    private var currentLoadedUri: String? = null
+    private var imageRevision = 0
+    private var hasDisplayedImage = false
+    private var pendingInitialEnhancement: (() -> Unit)? = null
+    private var currentCachedFile: File? = null
+    private var originalStreamFn: (() -> InputStream)? = null
+    private var enhancedRecoveryCount = 0
+    private val statusUpdateVersion = AtomicInteger()
+
+    var enhancedImageSourceFactory: ((File) -> BufferedSource?)? = null
+    var originalImageSourceFactory: (() -> BufferedSource?)? = null
+    var suppressDefaultStatus = false
+
+    private var processingJob: Job? = null
+    private var processingKey: EnhancementPollKey? = null
+    private var enhancedBitmap: Bitmap? = null
+    private var processedSwapView: SubsamplingScaleImageView? = null
+    private var outgoingProcessedView: SubsamplingScaleImageView? = null
+    private var processedSwapAnimator: ValueAnimator? = null
+
+    private data class EnhancementPollKey(
+        val revision: Int,
+        val mangaId: Long,
+        val chapterId: Long,
+        val pageIndex: Int,
+        val pageVariant: String,
+        val configHash: String,
+    )
+
+    var pageIndex: Int = -1
+    var mangaId: Long = -1L
+    var chapterId: Long = -1L
+    var readerPage: ReaderPage? = null
+    var enhancementVariantOverride: String? = null
+    var enhancementStreamOverride: (() -> InputStream)? = null
+    var processedTransitionStartFraction: Float = 0f
+    var processedTransitionEndFraction: Float = 1f
+    var controlsCurrentPageSelection: Boolean = true
+
+    protected fun addEnhancementStatusView(view: View) {
+        enhancementStatusViews += view
+        addView(view)
+    }
+
+    protected fun bringEnhancementStatusToFront() {
+        enhancementStatusViews.forEach { it.bringToFront() }
+    }
+
+    private val statusView: TextView by lazy {
+        TextView(context).apply {
+            layoutParams = LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                gravity = Gravity.BOTTOM or Gravity.START
+                setMargins(20, 0, 0, 20)
+            }
+            setTextColor(Color.WHITE)
+            setShadowLayer(5f, 0f, 0f, Color.BLACK)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setBackgroundColor(Color.TRANSPARENT)
+            setPadding(0, 0, 0, 0)
+            isVisible = false
+            this@ReaderPageImageView.addEnhancementStatusView(this)
+        }
+    }
+
+    private val enhancedOverlay: AppCompatImageView by lazy {
+        AppCompatImageView(context).apply {
+            layoutParams = LayoutParams(MATCH_PARENT, MATCH_PARENT)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            isVisible = false
+            this@ReaderPageImageView.addView(this)
+        }
+    }
+
+    private fun updateStatus(text: String?) {
+        val version = statusUpdateVersion.incrementAndGet()
+        val revision = imageRevision
+        val applyStatus = Runnable {
+            if (version == statusUpdateVersion.get() && revision == imageRevision) {
+                statusView.updateEnhancementStatus(text.takeIf { !suppressDefaultStatus && realCuganShowStatus })
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) applyStatus.run() else post(applyStatus)
+    }
+    // KMK <--
+
     var onImageLoaded: (() -> Unit)? = null
     var onImageLoadError: ((Throwable?) -> Unit)? = null
     var onScaleChanged: ((newScale: Float) -> Unit)? = null
@@ -82,18 +222,129 @@ open class ReaderPageImageView @JvmOverloads constructor(
 
     @CallSuper
     open fun onImageLoaded() {
+        // KMK -->
+        hasDisplayedImage = true
+        // KMK <--
         onImageLoaded?.invoke()
         background = pageBackground
+        // KMK -->
+        notifyVisibleImageDisplayed()
+        if (isSettingProcessedImage) {
+            pageView?.alpha = 1f
+            enhancedOverlay.animate().cancel()
+            enhancedOverlay.alpha = 0f
+            enhancedOverlay.isVisible = false
+            enhancedOverlay.setImageBitmap(null)
+            enhancedBitmap?.recycle()
+            enhancedBitmap = null
+            isSettingProcessedImage = false
+        }
+        // KMK <--
     }
+
+    // KMK -->
+    private fun notifyVisibleImageDisplayed() {
+        val revision = imageRevision
+        postOnAnimation {
+            postOnAnimation displayed@{
+                if (revision != imageRevision || !hasDisplayedImage) return@displayed
+                val enhance = pendingInitialEnhancement
+                pendingInitialEnhancement = null
+                enhance?.invoke()
+                if (isVisibleOnScreen()) {
+                    ImageEnhancer.onVisibleImageDisplayed(
+                        readerPage?.index ?: pageIndex,
+                        enhancementVariant(),
+                    )
+                }
+            }
+        }
+    }
+    // KMK <--
 
     @CallSuper
     open fun onImageLoadError(error: Throwable?) {
+        // KMK -->
+        if (recoverEnhancedCacheLoad(error)) return
+        // KMK <--
         onImageLoadError?.invoke(error)
+        // KMK -->
+        if (isSettingProcessedImage) {
+            pageView?.alpha = 1f
+            enhancedOverlay.setImageBitmap(null)
+            enhancedOverlay.isVisible = false
+            enhancedBitmap?.recycle()
+            enhancedBitmap = null
+            isSettingProcessedImage = false
+        }
+        // KMK <--
     }
+
+    // KMK -->
+    protected fun recoverEnhancedCacheLoad(error: Throwable?): Boolean {
+        val file = currentCachedFile ?: return false
+        val displayConfig = config ?: return false
+        val originalFactory = originalImageSourceFactory ?: run {
+            val stream = enhancementStreamOverride ?: originalStreamFn ?: readerPage?.stream ?: return false
+            { stream().use { Buffer().readFrom(it) } }
+        }
+        val revision = imageRevision
+        val retryEnhancement = enhancedRecoveryCount++ == 0
+        currentCachedFile = null
+        currentLoadedUri = null
+        processingJob?.cancel()
+        clearProcessedSwapView()
+        pageView?.alpha = 1f
+        enhancedOverlay.setImageBitmap(null)
+        enhancedOverlay.isVisible = false
+        enhancedBitmap?.recycle()
+        enhancedBitmap = null
+        isSettingProcessedImage = false
+        logcat(LogPriority.WARN, error) { "ReaderPageImageView: Restoring original after enhanced cache load failed" }
+        viewScope.launchIO {
+            ImageEnhancementCache.discardCachedImage(file)
+            val original = try {
+                originalFactory() ?: throw IllegalStateException("Original image is unavailable")
+            } catch (e: Exception) {
+                withUIContext { if (revision == imageRevision) onImageLoadError(e) }
+                return@launchIO
+            }
+            withUIContext {
+                if (revision != imageRevision) {
+                    original.close()
+                    return@withUIContext
+                }
+                prepareNonAnimatedImageView()
+                setNonAnimatedImage(original, displayConfig, originalStreamFn, allowEnhancement = retryEnhancement)
+                if (!retryEnhancement) updateStatus(context.getString(R.string.reader_status_raw))
+            }
+        }
+        return true
+    }
+    // KMK <--
 
     @CallSuper
     open fun onScaleChanged(newScale: Float) {
         onScaleChanged?.invoke(newScale)
+        // KMK -->
+        val animator = processedSwapAnimator
+        if (animator?.isRunning == true) {
+            post {
+                if (processedSwapAnimator === animator && animator.isRunning) {
+                    completeProcessedSwapTransition(notifyLoaded = true)
+                }
+            }
+        }
+        if (newScale != 1f && isSettingProcessedImage) {
+            enhancedOverlay.animate().cancel()
+            enhancedOverlay.isVisible = false
+            enhancedOverlay.setImageBitmap(null)
+            enhancedBitmap?.recycle()
+            enhancedBitmap = null
+            isSettingProcessedImage = false
+            pageView?.alpha = 1f
+        }
+        // KMK <--
     }
 
     @CallSuper
@@ -102,7 +353,30 @@ open class ReaderPageImageView @JvmOverloads constructor(
     }
 
     open fun onPageSelected(forward: Boolean) {
-        with(pageView as? SubsamplingScaleImageView) {
+        // KMK -->
+        val mId = readerPage?.chapter?.chapter?.manga_id ?: mangaId
+        val cId = readerPage?.chapter?.chapter?.id ?: chapterId
+        val pIdx = readerPage?.index ?: pageIndex
+
+        if (controlsCurrentPageSelection && pIdx >= 0) {
+            currentGlobalPageIndex = pIdx
+            ImageEnhancer.reprioritizeAround(pIdx, enhancementVariant())
+        }
+        if (hasDisplayedImage) notifyVisibleImageDisplayed()
+
+        if (hasDisplayedImage && pIdx >= 0 && mId != -1L && cId != -1L) {
+            if (realCuganEnabled) {
+                ImageEnhancementCache.init(context)
+                val configHash = ImageEnhancementCache.getConfigHash(readerPreferences)
+                startEnhancementPolling(mId, cId, pIdx, configHash)
+            }
+            ImageEnhancer.cancelRequestsLessThan(context.applicationContext, mId, cId, pIdx)
+            ImageEnhancer.cancelRequestsGreaterThan(context.applicationContext, mId, cId, pIdx + preloadSize)
+        }
+
+        val readySwapView = processedSwapView?.takeIf { it.isReady }
+        with(readySwapView ?: pageView as? SubsamplingScaleImageView) {
+            // KMK <--
             if (this == null) return
             if (isReady) {
                 landscapeZoom(forward)
@@ -154,6 +428,15 @@ open class ReaderPageImageView @JvmOverloads constructor(
     }
 
     fun setImage(drawable: Drawable, config: Config) {
+        // KMK -->
+        imageRevision++
+        hasDisplayedImage = false
+        pendingInitialEnhancement = null
+        processingJob?.cancel()
+        currentCachedFile = null
+        enhancedRecoveryCount = 0
+        originalStreamFn = null
+        // KMK <--
         this.config = config
         if (drawable is Animatable) {
             prepareAnimatedImageView()
@@ -164,23 +447,61 @@ open class ReaderPageImageView @JvmOverloads constructor(
         }
     }
 
-    fun setImage(source: BufferedSource, isAnimated: Boolean, config: Config) {
+    fun setImage(
+        source: BufferedSource,
+        isAnimated: Boolean,
+        config: Config,
+        // KMK -->
+        streamFn: (() -> InputStream)? = null,
+        // KMK <--
+    ) {
+        // KMK -->
+        imageRevision++
+        hasDisplayedImage = false
+        pendingInitialEnhancement = null
+        processingJob?.cancel()
+        currentCachedFile = null
+        enhancedRecoveryCount = 0
+        originalStreamFn = streamFn
+        // KMK <--
         this.config = config
         if (isAnimated) {
             prepareAnimatedImageView()
             setAnimatedImage(source, config)
         } else {
             prepareNonAnimatedImageView()
-            setNonAnimatedImage(source, config)
+            setNonAnimatedImage(source, config /* KMK --> */, streamFn /* KMK <-- */)
         }
     }
 
-    fun recycle() = pageView?.let {
-        when (it) {
-            is SubsamplingScaleImageView -> it.recycle()
-            is AppCompatImageView -> it.dispose()
+    fun recycle() {
+        // KMK -->
+        imageRevision++
+        hasDisplayedImage = false
+        pendingInitialEnhancement = null
+        updateStatus(null)
+        currentCachedFile = null
+        originalStreamFn = null
+        clearProcessedSwapView()
+        processingJob?.cancel()
+        processingJob = null
+        // KMK <--
+        pageView?.let {
+            when (it) {
+                is SubsamplingScaleImageView -> it.recycle()
+                is AppCompatImageView -> it.dispose()
+            }
+            it.isVisible = false
+            // KMK -->
+            enhancedOverlay.setImageBitmap(null)
+            enhancedOverlay.isVisible = false
+            enhancedBitmap?.recycle()
+            enhancedBitmap = null
+            isSettingProcessedImage = false
+            currentLoadedUri = null
+            invalidate()
+            // KMK <--
         }
-        it.isVisible = false
     }
 
     /**
@@ -265,11 +586,9 @@ open class ReaderPageImageView @JvmOverloads constructor(
         }
     }
 
-    private fun prepareNonAnimatedImageView() {
-        if (pageView is SubsamplingScaleImageView) return
-        removeView(pageView)
-
-        pageView = if (isWebtoon) {
+    // KMK -->
+    private fun createSubsamplingPageView(): SubsamplingScaleImageView {
+        return if (isWebtoon) {
             WebtoonSubsamplingImageView(context)
         } else {
             SubsamplingScaleImageView(context)
@@ -291,7 +610,21 @@ open class ReaderPageImageView @JvmOverloads constructor(
             )
             setOnClickListener { this@ReaderPageImageView.onViewClicked() }
         }
+    }
+    // KMK <--
+
+    private fun prepareNonAnimatedImageView() {
+        // KMK -->
+        clearProcessedSwapView()
+        // KMK <--
+        if (pageView is SubsamplingScaleImageView) return
+        removeView(pageView)
+
+        pageView = createSubsamplingPageView()
         addView(pageView, MATCH_PARENT, MATCH_PARENT)
+        // KMK -->
+        bringEnhancementStatusToFront()
+        // KMK <--
     }
 
     private fun SubsamplingScaleImageView.setupZoom(config: Config?) {
@@ -320,7 +653,23 @@ open class ReaderPageImageView @JvmOverloads constructor(
     private fun setNonAnimatedImage(
         data: Any,
         config: Config,
+        // KMK -->
+        streamFn: (() -> InputStream)? = null,
+        allowEnhancement: Boolean = true,
+        // KMK <--
     ) = (pageView as? SubsamplingScaleImageView)?.apply {
+        // KMK -->
+        pendingInitialEnhancement = if (allowEnhancement && realCuganEnabled && pageIndex >= 0 && mangaId != -1L) {
+            {
+                processImageHelper(
+                    streamFn = streamFn,
+                    originalData = (data as? BitmapDrawable)?.bitmap,
+                )
+            }
+        } else {
+            null
+        }
+        // KMK <--
         setDoubleTapZoomDuration(config.zoomDuration.getSystemScaledDuration())
         setMinimumScaleType(config.minimumScaleType)
         setMinimumDpi(1) // Just so that very small image will be fit for initial load
@@ -419,6 +768,9 @@ open class ReaderPageImageView @JvmOverloads constructor(
             }
         }
         addView(pageView, MATCH_PARENT, MATCH_PARENT)
+        // KMK -->
+        bringEnhancementStatusToFront()
+        // KMK <--
     }
 
     private fun setAnimatedImage(
@@ -480,6 +832,551 @@ open class ReaderPageImageView @JvmOverloads constructor(
         CENTER,
         RIGHT,
     }
+
+    // KMK -->
+    private fun SubsamplingScaleImageView.setImageWithCurrentCrop(source: ImageSource) {
+        setCropBorders(config?.cropBorders == true)
+        setImage(source)
+    }
+
+    private fun clearProcessedSwapView() {
+        processedSwapAnimator?.run {
+            removeAllUpdateListeners()
+            removeAllListeners()
+            cancel()
+        }
+        processedSwapAnimator = null
+
+        val swapView = processedSwapView
+        val outgoingView = outgoingProcessedView
+        if (swapView != null) {
+            currentLoadedUri = null
+            if (pageView === swapView) {
+                pageView = outgoingView
+            }
+            removeSubsamplingPageView(swapView)
+        }
+        outgoingView?.alpha = 1f
+        outgoingView?.clipBounds = null
+        processedSwapView = null
+        outgoingProcessedView = null
+    }
+
+    private fun completeProcessedSwapTransition(notifyLoaded: Boolean) {
+        processedSwapAnimator?.run {
+            removeAllUpdateListeners()
+            removeAllListeners()
+            cancel()
+        }
+        processedSwapAnimator = null
+
+        val swapView = processedSwapView ?: return
+        swapView.alpha = 1f
+        swapView.clipBounds = null
+        pageView = swapView
+
+        outgoingProcessedView?.let { outgoingView ->
+            if (outgoingView !== swapView) {
+                removeSubsamplingPageView(outgoingView)
+            }
+        }
+        processedSwapView = null
+        outgoingProcessedView = null
+
+        if (notifyLoaded) {
+            onImageLoaded()
+        }
+    }
+
+    private fun removeSubsamplingPageView(view: SubsamplingScaleImageView) {
+        view.setOnStateChangedListener(null)
+        view.setOnImageEventListener(null)
+        removeView(view)
+        view.recycle()
+    }
+
+    private fun displayedImageRect(view: SubsamplingScaleImageView): RectF? {
+        val center = view.center ?: return null
+        val scale = view.scale
+        val sourceWidth = view.sWidth
+        val sourceHeight = view.sHeight
+        if (scale <= 0f || sourceWidth <= 0 || sourceHeight <= 0 || view.width <= 0 || view.height <= 0) {
+            return null
+        }
+
+        val left = view.width / 2f - center.x * scale
+        val top = view.height / 2f - center.y * scale
+        return RectF(
+            left,
+            top,
+            left + sourceWidth * scale,
+            top + sourceHeight * scale,
+        )
+    }
+
+    private fun animateProcessedSwap(
+        activeView: SubsamplingScaleImageView,
+        targetConfig: Config?,
+        setImageBlock: SubsamplingScaleImageView.() -> Unit,
+    ) {
+        val targetScale = activeView.scale
+        val targetCenter = activeView.center?.let { PointF(it.x, it.y) }
+        val targetMinScale = activeView.minScale
+        val targetWidth = activeView.sWidth
+        val targetHeight = activeView.sHeight
+        val revealStart = processedTransitionStartFraction.coerceIn(0f, 1f)
+        val revealEnd = processedTransitionEndFraction.coerceIn(revealStart, 1f)
+        outgoingProcessedView = activeView
+        val swapView = createSubsamplingPageView().apply {
+            alpha = 0f
+            isVisible = true
+            setDoubleTapZoomDuration((targetConfig?.zoomDuration ?: 500).getSystemScaledDuration())
+            setMinimumScaleType(targetConfig?.minimumScaleType ?: SCALE_TYPE_CENTER_INSIDE)
+            setMinimumDpi(1)
+            setCropBorders(targetConfig?.cropBorders ?: false)
+            setOnImageEventListener(
+                object : SubsamplingScaleImageView.DefaultOnImageEventListener() {
+                    override fun onReady() {
+                        if (processedSwapView !== this@apply) return
+
+                        setupZoom(targetConfig)
+
+                        val wasZoomed =
+                            targetScale > 0f &&
+                                targetCenter != null &&
+                                targetMinScale > 0f &&
+                                targetWidth > 0 &&
+                                targetHeight > 0 &&
+                                targetScale > targetMinScale + 0.01f
+
+                        if (wasZoomed) {
+                            val zoomFactor = targetScale / targetMinScale
+                            val mappedCenter = PointF(
+                                (targetCenter.x / targetWidth) * sWidth,
+                                (targetCenter.y / targetHeight) * sHeight,
+                            )
+                            val mappedScale = (minScale * zoomFactor).coerceIn(minScale, maxScale)
+                            setScaleAndCenter(mappedScale, mappedCenter)
+                        } else if (isVisibleOnScreen()) {
+                            landscapeZoom(true)
+                        }
+
+                        val readyView = this@apply
+                        this@ReaderPageImageView.post {
+                            if (processedSwapView === readyView && readyView.isAttachedToWindow &&
+                                processedSwapAnimator == null
+                            ) {
+                                startProcessedSwapTransition(readyView, revealStart, revealEnd)
+                            }
+                        }
+                    }
+
+                    override fun onImageLoadError(e: Exception) {
+                        if (processedSwapView !== this@apply) return
+                        clearProcessedSwapView()
+                        this@ReaderPageImageView.onImageLoadError(e)
+                    }
+                },
+            )
+        }
+        processedSwapView = swapView
+        addView(swapView, 0, LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        swapView.setImageBlock()
+    }
+
+    private fun startProcessedSwapTransition(swapView: SubsamplingScaleImageView, revealStart: Float, revealEnd: Float) {
+        swapView.bringToFront()
+        bringEnhancementStatusToFront()
+        pageView = swapView
+        val imageRect = displayedImageRect(swapView)
+        val contentLeft = imageRect?.left ?: 0f
+        val contentWidth = imageRect?.width() ?: swapView.width.toFloat()
+        val viewWidth = swapView.width.coerceAtLeast(1)
+        val clipLeft = (contentLeft + contentWidth * revealStart)
+            .roundToInt()
+            .coerceIn(0, viewWidth - 1)
+        val clipRight = (contentLeft + contentWidth * revealEnd)
+            .roundToInt()
+            .coerceIn(clipLeft + 1, viewWidth)
+        swapView.clipBounds = Rect(clipLeft, 0, clipRight, swapView.height)
+
+        val animator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = PROCESSED_SWAP_DURATION_MS
+            interpolator = FastOutSlowInInterpolator()
+            addUpdateListener { swapView.alpha = it.animatedValue as Float }
+            doOnEnd {
+                if (processedSwapAnimator === this) {
+                    processedSwapAnimator = null
+                    completeProcessedSwapTransition(notifyLoaded = true)
+                }
+            }
+        }
+        processedSwapAnimator = animator
+        animator.start()
+    }
+
+    protected fun setProcessedSource(
+        file: File,
+        transformedSource: BufferedSource,
+        forceRefresh: Boolean = false,
+    ) {
+        val cachedConfig = file.name.substringAfter('_').removeSuffix(".webp")
+        val currentConfig = currentEnhancementConfigHash()
+        if (!realCuganEnabled || (cachedConfig != currentConfig && !cachedConfig.startsWith("${currentConfig}_"))) {
+            transformedSource.close()
+            return
+        }
+        val uriString = file.toURI().toString()
+        if (!forceRefresh && currentLoadedUri == uriString) {
+            transformedSource.close()
+            return
+        }
+        currentCachedFile = file
+        updateStatus(context.getString(R.string.reader_status_processed))
+
+        processedSwapView?.let { pendingView ->
+            if (pageView === pendingView) {
+                completeProcessedSwapTransition(notifyLoaded = false)
+            } else {
+                clearProcessedSwapView()
+            }
+        }
+        val activeView = pageView as? SubsamplingScaleImageView
+        if (activeView != null) {
+            animateProcessedSwap(activeView, config) {
+                setHardwareConfig(ImageUtil.canUseHardwareBitmap(transformedSource.peek()))
+                setImageWithCurrentCrop(ImageSource.inputStream(transformedSource.inputStream()))
+            }
+        } else {
+            transformedSource.close()
+        }
+        currentLoadedUri = uriString
+        isVisible = true
+    }
+
+    private fun enhancementVariant(): String {
+        return enhancementVariantOverride ?: readerPage?.enhancementKeySuffix.orEmpty()
+    }
+
+    private fun currentEnhancementConfigHash(): String = ImageEnhancementCache.getConfigHash(readerPreferences)
+
+    private fun buildEnhancementDataProvider(
+        streamFn: (() -> InputStream)? = null,
+        originalData: Any? = null,
+    ): (() -> Any?)? {
+        fun buffered(stream: (() -> InputStream)?): (() -> Any?)? {
+            return stream?.let { source ->
+                {
+                    try {
+                        source().use { input -> Buffer().readFrom(input) }
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+            }
+        }
+
+        enhancementStreamOverride?.let { enhancedStream ->
+            return buffered(enhancedStream)
+        }
+
+        readerPage?.let { page ->
+            return buffered(page.stream) ?: page.imageUrl?.let { { it } }
+        }
+
+        return when (originalData) {
+            is ReaderPage -> buffered(originalData.stream) ?: originalData.imageUrl?.let { { it } }
+            null -> buffered(streamFn)
+            else -> buffered(streamFn) ?: { originalData }
+        }
+    }
+
+    private fun enqueueEnhancement(
+        mId: Long,
+        cId: Long,
+        pIdx: Int,
+        highPriority: Boolean,
+        streamFn: (() -> InputStream)? = null,
+        originalData: Any? = null,
+    ) {
+        val dataProvider = buildEnhancementDataProvider(streamFn, originalData) ?: return
+        ImageEnhancer.enhanceLazy(
+            context = context.applicationContext,
+            mangaId = mId,
+            chapterId = cId,
+            pageIndex = pIdx,
+            highPriority = highPriority,
+            pageVariant = enhancementVariant(),
+            dataProvider = dataProvider,
+        )
+    }
+
+    fun promoteEnhancementRequest(highPriority: Boolean = true) {
+        if (!realCuganEnabled) return
+
+        val mId = readerPage?.chapter?.chapter?.manga_id ?: mangaId
+        val cId = readerPage?.chapter?.chapter?.id ?: chapterId
+        val pIdx = readerPage?.index ?: pageIndex
+        if (pIdx < 0 || mId == -1L || cId == -1L) return
+
+        ImageEnhancementCache.init(context)
+        val configHash = ImageEnhancementCache.getConfigHash(readerPreferences)
+        val pageVariant = enhancementVariant()
+
+        if (ImageEnhancementCache.getCachedImage(mId, cId, pIdx, configHash, pageVariant) != null) return
+        if (ImageEnhancementCache.isSkipped(mId, cId, pIdx, configHash, pageVariant)) return
+
+        enqueueEnhancement(mId, cId, pIdx, highPriority)
+    }
+
+    private fun requeueEnhancement(
+        mId: Long,
+        cId: Long,
+        pIdx: Int,
+        triggerData: Any?,
+        streamFn: (() -> InputStream)? = null,
+        forceCurrentPage: Boolean = false,
+    ) {
+        val dataProvider = buildEnhancementDataProvider(streamFn, triggerData) ?: return
+        val isCurrent = forceCurrentPage || pIdx == currentGlobalPageIndex || pIdx == ImageEnhancer.targetPageIndex
+        ImageEnhancer.enhanceLazy(
+            context = context.applicationContext,
+            mangaId = mId,
+            chapterId = cId,
+            pageIndex = pIdx,
+            highPriority = isCurrent,
+            pageVariant = enhancementVariant(),
+            dataProvider = dataProvider,
+        )
+    }
+
+    private suspend fun healInvalidEnhancedCache(
+        mId: Long,
+        cId: Long,
+        pIdx: Int,
+        configHash: String,
+        triggerData: Any?,
+        streamFn: (() -> InputStream)? = null,
+        forceCurrentPage: Boolean = false,
+    ) {
+        val pageVariant = enhancementVariant()
+        ImageEnhancementCache.removeCachedImage(mId, cId, pIdx, configHash, pageVariant)
+
+        withUIContext {
+            pageView?.alpha = 1f
+            enhancedOverlay.setImageBitmap(null)
+            enhancedOverlay.isVisible = false
+            enhancedBitmap?.recycle()
+            enhancedBitmap = null
+            isSettingProcessedImage = false
+            updateStatus(context.getString(R.string.reader_status_processing))
+        }
+
+        requeueEnhancement(mId, cId, pIdx, triggerData, streamFn, forceCurrentPage)
+    }
+
+    private fun SubsamplingScaleImageView.processImageHelper(
+        streamFn: (() -> InputStream)? = null,
+        originalData: Any? = null,
+    ) {
+        if (isSettingProcessedImage) return
+        if (!realCuganEnabled) {
+            updateStatus(context.getString(R.string.reader_status_raw))
+            return
+        }
+
+        val mId = readerPage?.chapter?.chapter?.manga_id ?: mangaId
+        val cId = readerPage?.chapter?.chapter?.id ?: chapterId
+        val pIdx = readerPage?.index ?: pageIndex
+        if (pIdx < 0 || mId == -1L || cId == -1L) return
+
+        ImageEnhancementCache.init(context)
+        val configHash = ImageEnhancementCache.getConfigHash(readerPreferences)
+        val pageVariant = enhancementVariant()
+
+        if (ImageEnhancementCache.isCached(mId, cId, pIdx, configHash, pageVariant)) {
+            startEnhancementPolling(mId, cId, pIdx, configHash, originalData, streamFn)
+            return
+        }
+
+        if (ImageEnhancementCache.isSkipped(mId, cId, pIdx, configHash, pageVariant)) {
+            updateStatus(context.getString(R.string.reader_status_raw))
+            return
+        }
+
+        val triggerDataProvider = buildEnhancementDataProvider(streamFn, originalData)
+        if (triggerDataProvider != null) {
+            val isFocusedTarget = ImageEnhancer.isFocusedTarget(pIdx, pageVariant)
+            val isInitialTargetPage = currentGlobalPageIndex < 0 && pIdx == ImageEnhancer.targetPageIndex
+            val canEnqueueNow = currentGlobalPageIndex >= 0 || isInitialTargetPage
+
+            if (canEnqueueNow) {
+                ImageEnhancer.enhanceLazy(
+                    context = context.applicationContext,
+                    mangaId = mId,
+                    chapterId = cId,
+                    pageIndex = pIdx,
+                    highPriority = isFocusedTarget,
+                    pageVariant = pageVariant,
+                    dataProvider = triggerDataProvider,
+                )
+            }
+        }
+
+        startEnhancementPolling(mId, cId, pIdx, configHash, originalData, streamFn)
+    }
+
+    private fun startEnhancementPolling(
+        mId: Long,
+        cId: Long,
+        pIdx: Int,
+        configHash: String,
+        originalData: Any? = null,
+        streamFn: (() -> InputStream)? = null,
+    ) {
+        val key = EnhancementPollKey(imageRevision, mId, cId, pIdx, enhancementVariant(), configHash)
+        if (processingKey == key && processingJob?.isActive == true) return
+        processingJob?.cancel()
+        processingKey = key
+        processingJob = viewScope.launchIO {
+            val pageVariant = key.pageVariant
+            val cacheEvents = ImageEnhancementCache.events
+                .filter { it.affects(mId, cId, pIdx, configHash, pageVariant) }
+                .produceIn(this)
+            try {
+                var wasEnhancing = false
+                var shouldCheckCache = true
+                while (isActive) {
+                    val checkedCache = shouldCheckCache
+                    if (shouldCheckCache) {
+                        shouldCheckCache = false
+                        if (ImageEnhancementCache.isSkipped(mId, cId, pIdx, configHash, pageVariant)) {
+                            withUIContext { updateStatus(context.getString(R.string.reader_status_raw)) }
+                            return@launchIO
+                        }
+                        val file = ImageEnhancementCache.getCachedImage(mId, cId, pIdx, configHash, pageVariant)
+                        if (file != null) {
+                            val alreadyDisplayed = withUIContext {
+                                if (key.revision == imageRevision && currentLoadedUri == file.toURI().toString()) {
+                                    updateStatus(context.getString(R.string.reader_status_processed))
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            if (alreadyDisplayed) return@launchIO
+
+                            val transformedSource = enhancedImageSourceFactory?.invoke(file)
+                            if (transformedSource != null) {
+                                withUIContext {
+                                    if (key.revision == imageRevision) {
+                                        setProcessedSource(file, transformedSource = transformedSource)
+                                    } else {
+                                        transformedSource.close()
+                                    }
+                                }
+                                return@launchIO
+                            }
+
+                            val source = ImageEnhancementCache.readCachedImage(file)
+                            if (source != null) {
+                                withUIContext {
+                                    if (key.revision == imageRevision) {
+                                        setProcessedSource(file, transformedSource = source)
+                                    } else {
+                                        source.close()
+                                    }
+                                }
+                                return@launchIO
+                            } else {
+                                healInvalidEnhancedCache(
+                                    mId = mId,
+                                    cId = cId,
+                                    pIdx = pIdx,
+                                    configHash = configHash,
+                                    triggerData = originalData,
+                                    streamFn = streamFn,
+                                    forceCurrentPage = pIdx == currentGlobalPageIndex,
+                                )
+                            }
+                        }
+                    }
+
+                    if (ImageEnhancer.isActivelyProcessing(mId, cId, pIdx, pageVariant)) {
+                        wasEnhancing = true
+                        updateStatus(context.activeEnhancementLabel(mId, cId, pIdx, pageVariant))
+                    } else if (ImageEnhancer.hasRequest(mId, cId, pIdx, pageVariant)) {
+                        if (!wasEnhancing) {
+                            updateStatus(context.getString(R.string.reader_status_queued))
+                        } else {
+                            updateStatus(context.getString(R.string.reader_status_finishing))
+                        }
+                    } else {
+                        if (!checkedCache) {
+                            shouldCheckCache = true
+                            continue
+                        }
+                        val current = currentGlobalPageIndex
+                        val shouldHeal = pIdx >= current && pIdx <= current + preloadSize
+                        if (shouldHeal && !ImageEnhancementCache.isSkipped(mId, cId, pIdx, configHash, pageVariant)) {
+                            val isCurrent = ImageEnhancer.isFocusedTarget(pIdx, pageVariant)
+                            enqueueEnhancement(
+                                mId,
+                                cId,
+                                pIdx,
+                                highPriority = isCurrent,
+                                originalData = originalData,
+                                streamFn = streamFn,
+                            )
+                        } else {
+                            updateStatus(context.getString(R.string.reader_status_raw))
+                            delay(2000)
+                            return@launchIO
+                        }
+                    }
+
+                    val event = withTimeoutOrNull(500) {
+                        cacheEvents.receive()
+                    }
+                    shouldCheckCache = event is ImageEnhancementCache.CacheEvent.Saved ||
+                        event is ImageEnhancementCache.CacheEvent.Skipped ||
+                        !ImageEnhancer.hasRequest(mId, cId, pIdx, pageVariant)
+                }
+            } catch (_: CancellationException) {
+                return@launchIO
+            } catch (e: Exception) {
+                logcat(LogPriority.ERROR, e) { "ReaderPageImageView: Error in polling for page $pIdx" }
+            } catch (e: OutOfMemoryError) {
+                logcat(LogPriority.ERROR, e) { "ReaderPageImageView: Not enough memory for enhanced page $pIdx" }
+                updateStatus(context.getString(R.string.reader_status_raw))
+            } finally {
+                cacheEvents.cancel()
+            }
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        super.onDetachedFromWindow()
+        imageRevision++
+        currentCachedFile = null
+        processingJob?.cancel()
+        processingJob = null
+
+        enhancedOverlay.setImageBitmap(null)
+        enhancedBitmap?.recycle()
+        enhancedBitmap = null
+        isSettingProcessedImage = false
+        currentLoadedUri = null
+        clearProcessedSwapView()
+    }
+
+    companion object {
+        var currentGlobalPageIndex: Int = -1
+    }
+    // KMK <--
 }
 
 private const val MAX_ZOOM_SCALE = 5F
+// KMK -->
+private const val PROCESSED_SWAP_DURATION_MS = 280L
+// KMK <--

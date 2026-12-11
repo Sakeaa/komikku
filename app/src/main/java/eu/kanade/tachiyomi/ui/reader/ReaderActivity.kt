@@ -99,6 +99,9 @@ import eu.kanade.tachiyomi.ui.reader.setting.ReaderOrientation
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderSettingsScreenModel
 import eu.kanade.tachiyomi.ui.reader.setting.ReadingMode
+import eu.kanade.tachiyomi.ui.reader.setting.realCuganEnabled
+import eu.kanade.tachiyomi.ui.reader.setting.waifu2xEnabled
+import eu.kanade.tachiyomi.ui.reader.setting.waifu2xNoiseLevel
 import eu.kanade.tachiyomi.ui.reader.viewer.ReaderProgressIndicator
 import eu.kanade.tachiyomi.ui.reader.viewer.pager.PagerConfig
 import eu.kanade.tachiyomi.ui.reader.viewer.pager.PagerViewer
@@ -110,12 +113,14 @@ import eu.kanade.tachiyomi.util.system.openInBrowser
 import eu.kanade.tachiyomi.util.system.toShareIntent
 import eu.kanade.tachiyomi.util.system.toast
 import eu.kanade.tachiyomi.util.view.setComposeContent
+import eu.kanade.tachiyomi.util.waifu2x.Waifu2x
 import exh.source.isEhBasedSource
 import exh.util.defaultReaderType
 import exh.util.mangaType
 import kotlinx.collections.immutable.persistentSetOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableSet
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -163,6 +168,10 @@ class ReaderActivity : BaseActivity() {
                 addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
             }
         }
+
+        // KMK -->
+        private const val UI_BUSY_COOLDOWN_MS = 350L
+        // KMK <--
     }
 
     private val readerPreferences = Injekt.get<ReaderPreferences>()
@@ -200,6 +209,10 @@ class ReaderActivity : BaseActivity() {
 
     var isScrollingThroughPages = false
         private set
+
+    // KMK -->
+    private var uiBusyJob: Job? = null
+    // KMK <--
 
     /**
      * Called when the activity is created. Initializes the presenter and configuration.
@@ -312,6 +325,25 @@ class ReaderActivity : BaseActivity() {
                 }
             }
             .launchIn(lifecycleScope)
+
+        // KMK -->
+        viewModel.state
+            .map { it.menuVisible }
+            .distinctUntilChanged()
+            .onEach { menuVisible ->
+                if (menuVisible) {
+                    uiBusyJob?.cancel()
+                    Waifu2x.setUiBusy(true)
+                } else {
+                    onUiInteracted()
+                }
+            }
+            .launchIn(lifecycleScope)
+
+        if (readerPreferences.waifu2xEnabled().get()) {
+            Waifu2x.init(this, readerPreferences.waifu2xNoiseLevel().get())
+        }
+        // KMK <--
     }
 
     private fun ReaderActivityBinding.setComposeOverlay(): Unit = composeOverlay.setComposeContent {
@@ -521,12 +553,34 @@ class ReaderActivity : BaseActivity() {
      * Called when the activity is destroyed. Cleans up the viewer, configuration and any view.
      */
     override fun onDestroy() {
+        // KMK -->
+        uiBusyJob?.cancel()
+        Waifu2x.setUiBusy(false)
+        // KMK <--
         super.onDestroy()
         viewModel.state.value.viewer?.destroy()
         config = null
         menuToggleToast?.cancel()
         readingModeToast?.cancel()
     }
+
+    // KMK -->
+    override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
+        onUiInteracted()
+        return super.dispatchTouchEvent(ev)
+    }
+
+    private fun onUiInteracted() {
+        Waifu2x.setUiBusy(true)
+        uiBusyJob?.cancel()
+        uiBusyJob = lifecycleScope.launch {
+            delay(UI_BUSY_COOLDOWN_MS)
+            if (!viewModel.state.value.menuVisible) {
+                Waifu2x.setUiBusy(false)
+            }
+        }
+    }
+    // KMK <--
 
     override fun onPause() {
         lifecycleScope.launchNonCancellable {
@@ -650,6 +704,9 @@ class ReaderActivity : BaseActivity() {
 
         val cropBorderPaged by readerPreferences.cropBorders.collectAsState()
         val cropBorderWebtoon by readerPreferences.cropBordersWebtoon.collectAsState()
+        // KMK -->
+        val imageEnhancementEnabled by readerPreferences.realCuganEnabled().collectAsState()
+        // KMK <--
         // SY -->
         val readingMode = viewModel.getMangaReadingMode()
         val isPagerType = ReadingMode.isPagerType(readingMode)
@@ -722,6 +779,19 @@ class ReaderActivity : BaseActivity() {
                 menuToggleToast?.cancel()
                 menuToggleToast = toast(if (enabled) MR.strings.on else MR.strings.off)
             },
+            // KMK -->
+            imageEnhancementEnabled = imageEnhancementEnabled,
+            onClickImageEnhancement = {
+                val enabled = viewModel.toggleImageEnhancement()
+                menuToggleToast?.cancel()
+                menuToggleToast = toast(
+                    getString(
+                        R.string.reader_image_enhancement_toast,
+                        stringResource(if (enabled) MR.strings.on else MR.strings.off),
+                    ),
+                )
+            },
+            // KMK <--
             onClickSettings = viewModel::openSettingsDialog,
             // SY -->
             isExhToolsVisible = state.ehUtilsVisible,

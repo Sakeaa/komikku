@@ -3,22 +3,37 @@ package eu.kanade.tachiyomi.ui.reader.viewer.pager
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Color
+import android.util.TypedValue
+import android.view.Gravity
 import android.view.LayoutInflater
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.TextView
 import androidx.annotation.ColorInt
 import androidx.core.view.isVisible
 import eu.kanade.presentation.util.formattedMessage
+import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.databinding.ReaderErrorBinding
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.ui.reader.model.InsertPage
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
+import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
+import eu.kanade.tachiyomi.ui.reader.setting.realCuganEnabled
+import eu.kanade.tachiyomi.ui.reader.setting.realCuganShowStatus
 import eu.kanade.tachiyomi.ui.reader.viewer.ReaderPageImageView
 import eu.kanade.tachiyomi.ui.reader.viewer.ReaderProgressIndicator
+import eu.kanade.tachiyomi.ui.reader.viewer.activeEnhancementLabel
+import eu.kanade.tachiyomi.ui.reader.viewer.updateEnhancementStatus
 import eu.kanade.tachiyomi.ui.webview.WebViewActivity
+import eu.kanade.tachiyomi.util.waifu2x.ImageEnhancementCache
+import eu.kanade.tachiyomi.util.waifu2x.ImageEnhancer
 import eu.kanade.tachiyomi.widget.ViewPagerAdapter
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import logcat.LogPriority
@@ -32,6 +47,10 @@ import tachiyomi.core.common.util.system.ImageUtil
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.decoder.ImageDecoder
 import tachiyomi.i18n.MR
+import uy.kohesive.injekt.Injekt
+import uy.kohesive.injekt.api.get
+import java.io.File
+import java.io.InputStream
 import kotlin.math.max
 
 /**
@@ -76,7 +95,27 @@ class PagerPageHolder(
      */
     private var extraLoadJob: Job? = null
 
+    // KMK -->
+    private var extraEnhancementWatchJob: Job? = null
+    private var extraEnhancementState: String? = null
+    private var halfStatusJob: Job? = null
+    private val readerPreferences by lazy { Injekt.get<ReaderPreferences>() }
+    private val leftStatusView by lazy { createHalfStatusView(Gravity.BOTTOM or Gravity.START) }
+    private val rightStatusView by lazy { createHalfStatusView(Gravity.BOTTOM or Gravity.END) }
+    // KMK <--
+
     init {
+        // KMK -->
+        pageIndex = page.index
+        mangaId = viewer.activity.viewModel.manga?.id ?: -1L
+        chapterId = page.chapter.chapter.id ?: -1L
+        readerPage = page
+        suppressDefaultStatus = extraPage != null
+        originalImageSourceFactory = { buildOriginalDisplaySource() }
+        if (usesEnhancedDisplayTransform()) {
+            enhancedImageSourceFactory = { buildEnhancedDisplaySource(it) }
+        }
+        // KMK <--
         loadJob = scope.launch { loadPageAndProcessStatus(1) }
         // SY -->
         extraLoadJob = scope.launch { loadPageAndProcessStatus(2) }
@@ -92,6 +131,13 @@ class PagerPageHolder(
         loadJob = null
         extraLoadJob?.cancel()
         extraLoadJob = null
+        // KMK -->
+        extraEnhancementWatchJob?.cancel()
+        extraEnhancementWatchJob = null
+        halfStatusJob?.cancel()
+        halfStatusJob = null
+        recycle()
+        // KMK <--
     }
 
     private fun initProgressIndicator() {
@@ -222,11 +268,18 @@ class PagerPageHolder(
                         landscapeZoomScaleType = viewer.config.landscapeZoomScaleType,
                         // KMK <--
                     ),
+                    // KMK -->
+                    streamFn.takeUnless { usesEnhancedDisplayTransform() },
+                    // KMK <--
                 )
                 if (!isAnimated) {
                     pageBackground = background
                 }
                 removeErrorLayout()
+                // KMK -->
+                startExtraEnhancementWatcherIfNeeded()
+                startHalfStatusWatcherIfNeeded()
+                // KMK <--
             }
         } catch (e: Throwable) {
             logcat(LogPriority.ERROR, e)
@@ -433,10 +486,27 @@ class PagerPageHolder(
         progressIndicator?.hide()
     }
 
+    // KMK -->
+    override fun onPageSelected(forward: Boolean) {
+        setTransitionTargetPage(page)
+        super.onPageSelected(forward)
+        ImageEnhancer.reprioritizeAround(
+            pageIndex = page.index,
+            pageVariant = page.enhancementKeySuffix,
+            secondaryPageIndex = extraPage?.index,
+            secondaryPageVariant = extraPage?.enhancementKeySuffix.orEmpty(),
+        )
+        ensureVisibleExtraPageEnhancement()
+    }
+    // KMK <--
+
     /**
      * Called when an image fails to decode.
      */
     override fun onImageLoadError(error: Throwable?) {
+        // KMK -->
+        if (recoverEnhancedCacheLoad(error)) return
+        // KMK <--
         super.onImageLoadError(error)
         setError(error)
     }
@@ -486,4 +556,307 @@ class PagerPageHolder(
         errorLayout?.root?.isVisible = false
         errorLayout = null
     }
+
+    // KMK -->
+    private fun createHalfStatusView(gravity: Int): TextView {
+        return TextView(context).apply {
+            layoutParams = LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                this.gravity = gravity
+                setMargins(20, 0, 20, 20)
+            }
+            setTextColor(Color.WHITE)
+            setShadowLayer(5f, 0f, 0f, Color.BLACK)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setBackgroundColor(Color.TRANSPARENT)
+            setPadding(0, 0, 0, 0)
+            isVisible = false
+            this@PagerPageHolder.addEnhancementStatusView(this)
+        }
+    }
+
+    private fun usesEnhancedDisplayTransform(): Boolean {
+        return extraPage != null || viewer.config.dualPageSplit || viewer.config.dualPageRotateToFit
+    }
+
+    private fun currentEnhancedFile(targetPage: ReaderPage): File? {
+        if (!readerPreferences.realCuganEnabled().get()) return null
+        val key = enhancementCacheKey(targetPage) ?: return null
+        ImageEnhancementCache.init(context)
+        return ImageEnhancementCache.getCachedImage(
+            key.mangaId,
+            key.chapterId,
+            key.pageIndex,
+            key.configHash,
+            key.pageVariant,
+        )
+    }
+
+    private fun enhancementCacheKey(targetPage: ReaderPage): ImageEnhancementCache.CacheKey? {
+        val mId = viewer.activity.viewModel.manga?.id ?: return null
+        val cId = targetPage.chapter.chapter.id ?: return null
+        return ImageEnhancementCache.CacheKey(
+            mangaId = mId,
+            chapterId = cId,
+            pageIndex = targetPage.index,
+            configHash = ImageEnhancementCache.getConfigHash(readerPreferences),
+            pageVariant = targetPage.enhancementKeySuffix,
+        )
+    }
+
+    private fun currentDisplayStream(targetPage: ReaderPage): InputStream? {
+        val enhancedFile = currentEnhancedFile(targetPage)
+        return try {
+            if (enhancedFile != null) {
+                ImageEnhancementCache.readCachedImage(enhancedFile)?.inputStream() ?: targetPage.stream?.invoke()
+            } else {
+                targetPage.stream?.invoke()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            targetPage.stream?.invoke()
+        }
+    }
+
+    private fun buildEnhancedDisplaySource(primaryEnhancedFile: File): BufferedSource? {
+        val primaryStream = ImageEnhancementCache.readCachedImage(primaryEnhancedFile)?.inputStream() ?: return null
+        return primaryStream.use { s1 ->
+            val primaryBuf = Buffer().readFrom(s1)
+            val secondary = extraPage
+            if (secondary != null) {
+                val extraStream = currentDisplayStream(secondary) ?: return null
+                extraStream.use { s2 ->
+                    mergePages(primaryBuf, Buffer().readFrom(s2))
+                }
+            } else if (viewer.config.dualPageSplit) {
+                process(item.first, primaryBuf)
+            } else {
+                mergePages(primaryBuf, null)
+            }
+        }
+    }
+
+    private fun buildOriginalDisplaySource(): BufferedSource? {
+        val primaryStream = page.stream?.invoke() ?: return null
+        return primaryStream.use { primary ->
+            val primaryBuf = Buffer().readFrom(primary)
+            val secondary = extraPage
+            if (secondary != null) {
+                val secondaryStream = secondary.stream?.invoke() ?: return null
+                secondaryStream.use { s2 -> mergePages(primaryBuf, Buffer().readFrom(s2)) }
+            } else if (viewer.config.dualPageSplit) {
+                process(item.first, primaryBuf)
+            } else {
+                mergePages(primaryBuf, null)
+            }
+        }
+    }
+
+    private fun setTransitionTargetPage(targetPage: ReaderPage?) {
+        if (extraPage == null || targetPage == null) {
+            processedTransitionStartFraction = 0f
+            processedTransitionEndFraction = 1f
+            return
+        }
+        val isLTR = (viewer !is R2LPagerViewer) xor viewer.config.invertDoublePages
+        val leftPage = if (isLTR) page else extraPage
+        if (targetPage == leftPage) {
+            processedTransitionStartFraction = 0f
+            processedTransitionEndFraction = 0.5f
+        } else {
+            processedTransitionStartFraction = 0.5f
+            processedTransitionEndFraction = 1f
+        }
+    }
+
+    private fun currentEnhancementState(targetPage: ReaderPage): String {
+        if (!readerPreferences.realCuganEnabled().get()) return "disabled"
+        val key = enhancementCacheKey(targetPage) ?: return "missing-key"
+        ImageEnhancementCache.init(context)
+        return when {
+            ImageEnhancementCache.isSkipped(key.mangaId, key.chapterId, key.pageIndex, key.configHash, key.pageVariant) -> "skipped"
+            ImageEnhancementCache.isCached(key.mangaId, key.chapterId, key.pageIndex, key.configHash, key.pageVariant) -> "cached"
+            else -> "raw"
+        }
+    }
+
+    private fun cacheStateAfterEvent(event: ImageEnhancementCache.CacheEvent): String {
+        return when (event) {
+            is ImageEnhancementCache.CacheEvent.Saved -> "cached"
+            is ImageEnhancementCache.CacheEvent.Skipped -> "skipped"
+            is ImageEnhancementCache.CacheEvent.Removed,
+            ImageEnhancementCache.CacheEvent.Cleared,
+            -> "raw"
+        }
+    }
+
+    private suspend fun smoothRefreshCombinedDisplay() {
+        val secondaryPage = extraPage ?: return
+        val rendered = withIOContext {
+            val primaryEnhancedFile = currentEnhancedFile(page)
+            val secondaryEnhancedFile = currentEnhancedFile(secondaryPage)
+            val anchorFile = primaryEnhancedFile ?: secondaryEnhancedFile ?: return@withIOContext null
+            val transformedSource = if (primaryEnhancedFile != null) {
+                buildEnhancedDisplaySource(primaryEnhancedFile)
+            } else {
+                val primaryStream = currentDisplayStream(page) ?: return@withIOContext null
+                primaryStream.use { s1 ->
+                    val extraStream = currentDisplayStream(secondaryPage) ?: return@withIOContext null
+                    extraStream.use { s2 ->
+                        mergePages(Buffer().readFrom(s1), Buffer().readFrom(s2))
+                    }
+                }
+            } ?: return@withIOContext null
+            anchorFile to transformedSource
+        } ?: return
+        withUIContext {
+            setTransitionTargetPage(secondaryPage)
+            setProcessedSource(rendered.first, transformedSource = rendered.second, forceRefresh = true)
+        }
+    }
+
+    private fun startExtraEnhancementWatcherIfNeeded() {
+        val targetPage = extraPage ?: return
+        if (!readerPreferences.realCuganEnabled().get()) return
+        if (extraEnhancementWatchJob?.isActive == true) return
+
+        extraEnhancementWatchJob?.cancel()
+        extraEnhancementWatchJob = scope.launch {
+            val key = enhancementCacheKey(targetPage) ?: return@launch
+            extraEnhancementState = withIOContext { currentEnhancementState(targetPage) }
+            ImageEnhancementCache.events.collect { event ->
+                if (!event.affects(key.mangaId, key.chapterId, key.pageIndex, key.configHash, key.pageVariant)) {
+                    return@collect
+                }
+                val newState = cacheStateAfterEvent(event)
+                if (newState != extraEnhancementState) {
+                    val previousState = extraEnhancementState
+                    extraEnhancementState = newState
+                    if (
+                        newState == "cached" &&
+                        previousState != "cached" &&
+                        page.status == Page.State.Ready &&
+                        targetPage.status == Page.State.Ready
+                    ) {
+                        try {
+                            smoothRefreshCombinedDisplay()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            logcat(LogPriority.WARN, e) { "PagerPageHolder: Keeping current spread after enhancement refresh failed" }
+                        } catch (e: OutOfMemoryError) {
+                            logcat(LogPriority.ERROR, e) { "PagerPageHolder: Not enough memory to refresh enhanced spread" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun startHalfStatusWatcherIfNeeded() {
+        if (extraPage == null) {
+            leftStatusView.isVisible = false
+            rightStatusView.isVisible = false
+            halfStatusJob?.cancel()
+            halfStatusJob = null
+            return
+        }
+
+        suppressDefaultStatus = true
+        halfStatusJob?.cancel()
+        halfStatusJob = scope.launch {
+            val isLTR = (viewer !is R2LPagerViewer) xor viewer.config.invertDoublePages
+            val leftPage = if (isLTR) page else extraPage
+            val rightPage = if (isLTR) extraPage else page
+            val leftKey = leftPage?.let(::enhancementCacheKey)
+            val rightKey = rightPage?.let(::enhancementCacheKey)
+            var leftState = leftPage?.let { withIOContext { currentEnhancementState(it) } }
+            var rightState = rightPage?.let { withIOContext { currentEnhancementState(it) } }
+
+            launch {
+                ImageEnhancementCache.events.collect { event ->
+                    if (leftKey != null &&
+                        event.affects(leftKey.mangaId, leftKey.chapterId, leftKey.pageIndex, leftKey.configHash, leftKey.pageVariant)
+                    ) {
+                        leftState = cacheStateAfterEvent(event)
+                    }
+                    if (rightKey != null &&
+                        event.affects(rightKey.mangaId, rightKey.chapterId, rightKey.pageIndex, rightKey.configHash, rightKey.pageVariant)
+                    ) {
+                        rightState = cacheStateAfterEvent(event)
+                    }
+                }
+            }
+
+            while (isActive) {
+                if (!readerPreferences.realCuganEnabled().get() || !readerPreferences.realCuganShowStatus().get()) {
+                    leftStatusView.isVisible = false
+                    rightStatusView.isVisible = false
+                } else {
+                    if (leftState != "cached" && leftKey != null &&
+                        !ImageEnhancer.hasRequest(leftKey.mangaId, leftKey.chapterId, leftKey.pageIndex, leftKey.pageVariant)
+                    ) {
+                        leftState = leftPage?.let { withIOContext { currentEnhancementState(it) } }
+                    }
+                    if (rightState != "cached" && rightKey != null &&
+                        !ImageEnhancer.hasRequest(rightKey.mangaId, rightKey.chapterId, rightKey.pageIndex, rightKey.pageVariant)
+                    ) {
+                        rightState = rightPage?.let { withIOContext { currentEnhancementState(it) } }
+                    }
+                    leftStatusView.updateEnhancementStatus(enhancementStatusLabel(leftPage, leftState))
+                    rightStatusView.updateEnhancementStatus(enhancementStatusLabel(rightPage, rightState))
+                }
+                delay(500)
+            }
+        }
+    }
+
+    private fun enhancementStatusLabel(targetPage: ReaderPage?, cacheState: String?): String? {
+        targetPage ?: return null
+        if (!readerPreferences.realCuganEnabled().get()) return null
+        val mId = viewer.activity.viewModel.manga?.id ?: return null
+        val cId = targetPage.chapter.chapter.id ?: return null
+        val variant = targetPage.enhancementKeySuffix
+        return when {
+            cacheState == "cached" -> context.getString(R.string.reader_status_processed)
+            cacheState == "skipped" -> context.getString(R.string.reader_status_raw)
+            ImageEnhancer.isActivelyProcessing(mId, cId, targetPage.index, variant) ->
+                context.activeEnhancementLabel(mId, cId, targetPage.index, variant)
+            ImageEnhancer.hasRequest(mId, cId, targetPage.index, variant) ->
+                context.getString(R.string.reader_status_queued)
+            else -> context.getString(R.string.reader_status_raw)
+        }
+    }
+
+    private fun ensureVisibleExtraPageEnhancement() {
+        val targetPage = extraPage ?: return
+        if (!readerPreferences.realCuganEnabled().get()) return
+        val mId = viewer.activity.viewModel.manga?.id ?: return
+        val cId = targetPage.chapter.chapter.id ?: return
+        val originalStream = targetPage.stream ?: return
+
+        ImageEnhancementCache.init(context)
+        val configHash = ImageEnhancementCache.getConfigHash(readerPreferences)
+        val variant = targetPage.enhancementKeySuffix
+        if (ImageEnhancementCache.isCached(mId, cId, targetPage.index, configHash, variant)) return
+        if (ImageEnhancementCache.isSkipped(mId, cId, targetPage.index, configHash, variant)) {
+            ImageEnhancementCache.removeSkipMarker(mId, cId, targetPage.index, configHash, variant)
+        }
+
+        ImageEnhancer.enhanceLazy(
+            context = context.applicationContext,
+            mangaId = mId,
+            chapterId = cId,
+            pageIndex = targetPage.index,
+            highPriority = true,
+            pageVariant = variant,
+        ) {
+            try {
+                originalStream().use { Buffer().readFrom(it) }
+            } catch (_: Exception) {
+                targetPage.imageUrl
+            }
+        }
+    }
+    // KMK <--
 }

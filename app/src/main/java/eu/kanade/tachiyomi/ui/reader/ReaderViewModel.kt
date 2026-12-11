@@ -41,6 +41,7 @@ import eu.kanade.tachiyomi.ui.reader.model.ViewerChapters
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderOrientation
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import eu.kanade.tachiyomi.ui.reader.setting.ReadingMode
+import eu.kanade.tachiyomi.ui.reader.setting.realCuganEnabled
 import eu.kanade.tachiyomi.ui.reader.viewer.Viewer
 import eu.kanade.tachiyomi.ui.reader.viewer.pager.PagerViewer
 import eu.kanade.tachiyomi.ui.reader.viewer.pager.R2LPagerViewer
@@ -51,6 +52,7 @@ import eu.kanade.tachiyomi.util.lang.byteSize
 import eu.kanade.tachiyomi.util.storage.DiskUtil
 import eu.kanade.tachiyomi.util.storage.DiskUtil.MAX_FILE_NAME_BYTES
 import eu.kanade.tachiyomi.util.storage.cacheImageDir
+import eu.kanade.tachiyomi.util.waifu2x.ImageEnhancer
 import exh.metadata.metadata.RaisedSearchMetadata
 import exh.source.MERGED_SOURCE_ID
 import exh.source.getMainSource
@@ -481,6 +483,12 @@ class ReaderViewModel @JvmOverloads constructor(
                         // SY <--
                     )
 
+                    // KMK -->
+                    val targetChapter = chapterList.first { chapterId == it.chapter.id }
+                    ImageEnhancer.reset(
+                        page ?: chapterPageIndex.takeIf { it >= 0 } ?: targetChapter.chapter.last_page_read,
+                    )
+                    // KMK <--
                     loadChapter(
                         loader!!,
                         chapterList.first { chapterId == it.chapter.id },
@@ -1096,6 +1104,12 @@ class ReaderViewModel @JvmOverloads constructor(
         }
     }
     // SY <--
+
+    // KMK -->
+    fun toggleImageEnhancement(): Boolean {
+        return readerPreferences.realCuganEnabled().toggle()
+    }
+    // KMK <--
 
     /**
      * Generate a filename for the given [manga] and [page]
