@@ -22,6 +22,8 @@ import eu.kanade.tachiyomi.ui.reader.model.ChapterTransition
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
 import eu.kanade.tachiyomi.ui.reader.model.ViewerChapters
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
+import eu.kanade.tachiyomi.ui.reader.setting.realCuganEnabled
+import eu.kanade.tachiyomi.ui.reader.setting.realCuganPreloadSize
 import eu.kanade.tachiyomi.ui.reader.viewer.ReaderPageImageView
 import eu.kanade.tachiyomi.ui.reader.viewer.Viewer
 import eu.kanade.tachiyomi.ui.reader.viewer.ViewerNavigation.NavigationRegion
@@ -282,6 +284,14 @@ class WebtoonViewer(
         pageSelectionSequence++
         dispatchPageSelectedToHolder(page, pageSelectionSequence)
         preloadNextLogicalPage(page)
+        if (readerPreferences.realCuganEnabled().get()) {
+            ImageEnhancer.preloadUpcomingPages(
+                context = activity,
+                pages = pages,
+                fromIndexExclusive = page.index,
+                count = readerPreferences.realCuganPreloadSize().get(),
+            )
+        }
         // KMK <--
 
         // Preload next chapter once we're within the last 5 pages of the current chapter

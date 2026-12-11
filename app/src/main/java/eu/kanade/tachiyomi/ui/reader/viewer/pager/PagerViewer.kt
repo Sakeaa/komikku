@@ -19,6 +19,9 @@ import eu.kanade.tachiyomi.ui.reader.model.InsertPage
 import eu.kanade.tachiyomi.ui.reader.model.ReaderItem
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
 import eu.kanade.tachiyomi.ui.reader.model.ViewerChapters
+import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
+import eu.kanade.tachiyomi.ui.reader.setting.realCuganEnabled
+import eu.kanade.tachiyomi.ui.reader.setting.realCuganPreloadSize
 import eu.kanade.tachiyomi.ui.reader.viewer.Viewer
 import eu.kanade.tachiyomi.ui.reader.viewer.ViewerNavigation.NavigationRegion
 import eu.kanade.tachiyomi.util.waifu2x.ImageEnhancer
@@ -40,6 +43,10 @@ abstract class PagerViewer(
 ) : Viewer {
 
     val downloadManager: DownloadManager by injectLazy()
+
+    // KMK -->
+    private val readerPreferences: ReaderPreferences by injectLazy()
+    // KMK <--
 
     val scope = MainScope()
 
@@ -196,6 +203,12 @@ abstract class PagerViewer(
             .filterIsInstance<PagerPageHolder>()
             .firstOrNull { it.item.first == page || it.item.second == page }
 
+    // KMK -->
+    internal fun isSelectedHolder(holder: PagerPageHolder): Boolean {
+        return adapter.joinedItems.getOrNull(pager.currentItem) == holder.item
+    }
+    // KMK <--
+
     /**
      * Called when a new page (either a [ReaderPage] or [ChapterTransition]) is marked as active
      */
@@ -255,7 +268,20 @@ abstract class PagerViewer(
         activity.onPageSelected(page, hasExtraPage)
 
         // Notify holder of page change
-        getPageHolder(page)?.onPageSelected(forward)
+        val holder = getPageHolder(page)
+        holder?.onPageSelected(forward)
+
+        // KMK -->
+        if (readerPreferences.realCuganEnabled().get()) {
+            val anchorIndex = maxOf(page.index, (holder?.item?.second as? ReaderPage)?.index ?: page.index)
+            ImageEnhancer.preloadUpcomingPages(
+                context = activity,
+                pages = pages,
+                fromIndexExclusive = anchorIndex,
+                count = readerPreferences.realCuganPreloadSize().get(),
+            )
+        }
+        // KMK <--
 
         // Skip preload on inserts it causes unwanted page jumping
         if (page is InsertPage) {

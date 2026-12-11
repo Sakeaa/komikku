@@ -10,6 +10,7 @@ import eu.kanade.tachiyomi.ui.reader.model.ReaderChapter
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import eu.kanade.tachiyomi.ui.reader.setting.realCuganEnabled
+import eu.kanade.tachiyomi.ui.reader.setting.realCuganPreloadSize
 import eu.kanade.tachiyomi.util.waifu2x.ImageEnhancer
 import exh.source.isEhBasedSource
 import exh.util.DataSaver
@@ -40,6 +41,7 @@ import java.util.concurrent.PriorityBlockingQueue
 import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.concurrent.atomics.incrementAndFetch
+import kotlin.math.max
 import kotlin.math.min
 
 /**
@@ -168,7 +170,14 @@ internal class HttpPageLoader(
         if (page.status == Page.State.Queue) {
             queuedPages += PriorityPage(page, PriorityPage.DEFAULT).also { queue.offer(it) }
         }
-        queuedPages += preloadNextPages(page, preloadSize)
+        // KMK -->
+        val effectivePreloadSize = if (readerPreferences.realCuganEnabled().get()) {
+            max(readerPreferences.preloadSize.get(), readerPreferences.realCuganPreloadSize().get())
+        } else {
+            preloadSize
+        }
+        queuedPages += preloadNextPages(page, effectivePreloadSize)
+        // KMK <--
 
         suspendCancellableCoroutine<Nothing> { continuation ->
             continuation.invokeOnCancellation {

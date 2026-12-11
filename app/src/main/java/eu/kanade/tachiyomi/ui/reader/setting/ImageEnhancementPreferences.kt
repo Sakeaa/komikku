@@ -46,7 +46,7 @@ fun ReaderPreferences.realEsrganStyle(): Preference<Int> =
     preferenceStore.getInt("pref_realesrgan_style", 0)
 
 fun ReaderPreferences.realCuganPreloadSize(): Preference<Int> =
-    preferenceStore.getInt("pref_realcugan_preload_size", 3)
+    preferenceStore.getInt("pref_realcugan_preload_size", 16)
 
 fun ReaderPreferences.realCuganProEnabled(): Preference<Boolean> =
     preferenceStore.getBoolean("pref_realcugan_pro_enabled", false)

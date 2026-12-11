@@ -13,6 +13,7 @@ import eu.kanade.tachiyomi.data.coil.enhanced
 import eu.kanade.tachiyomi.data.coil.mangaId
 import eu.kanade.tachiyomi.data.coil.pageIndex
 import eu.kanade.tachiyomi.data.coil.pageVariant
+import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import eu.kanade.tachiyomi.ui.reader.setting.realCuganPerformanceMode
@@ -203,6 +204,27 @@ object ImageEnhancer {
             page.enhancementStream?.let(::bufferStream)
                 ?: page.stream?.let(::bufferStream)
                 ?: page.imageUrl
+        }
+    }
+
+    /**
+     * Queues up to [count] already-ready upcoming pages in the current chapter for background
+     * enhancement (covers local archives/directories, downloaded chapters, and cached HTTP pages).
+     */
+    fun preloadUpcomingPages(
+        context: Context,
+        pages: List<ReaderPage>,
+        fromIndexExclusive: Int,
+        count: Int,
+    ) {
+        if (count <= 0 || fromIndexExclusive >= pages.lastIndex) return
+        val appContext = context.applicationContext
+        val endIndex = minOf(pages.size, fromIndexExclusive + 1 + count)
+        for (i in (fromIndexExclusive + 1) until endIndex) {
+            val candidate = pages[i]
+            if (candidate.status == Page.State.Ready) {
+                enhance(appContext, candidate, highPriority = false)
+            }
         }
     }
 

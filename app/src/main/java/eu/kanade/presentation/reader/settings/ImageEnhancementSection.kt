@@ -322,7 +322,7 @@ internal fun ImageEnhancementSection(preferences: ReaderPreferences) {
 
     UpscaleChipRow(androidStringResource(R.string.reader_preload_pages)) {
         val realCuganPreloadSize by preferences.realCuganPreloadSize().collectAsState()
-        listOf(1, 2, 3, 5, 8).map { size ->
+        listOf(1, 2, 3, 5, 8, 12, 16).map { size ->
             FilterChip(
                 selected = realCuganPreloadSize == size,
                 onClick = { preferences.realCuganPreloadSize().set(size) },

@@ -38,6 +38,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
@@ -107,6 +108,7 @@ class PagerPageHolder(
     private var extraEnhancementWatchJob: Job? = null
     private var extraEnhancementState: String? = null
     private var halfStatusJob: Job? = null
+    private var hasReceivedSelection = false
     private val readerPreferences by lazy { Injekt.get<ReaderPreferences>() }
     private val leftStatusView by lazy { createHalfStatusView(Gravity.BOTTOM or Gravity.START) }
     private val rightStatusView by lazy { createHalfStatusView(Gravity.BOTTOM or Gravity.END) }
@@ -123,11 +125,8 @@ class PagerPageHolder(
         if (usesEnhancedDisplayTransform()) {
             enhancedImageSourceFactory = { buildEnhancedDisplaySource(it) }
         }
+        loadJob = scope.launch { loadPagesAndProcessStatus() }
         // KMK <--
-        loadJob = scope.launch { loadPageAndProcessStatus(1) }
-        // SY -->
-        extraLoadJob = scope.launch { loadPageAndProcessStatus(2) }
-        // SY <--
     }
 
     /**
@@ -160,39 +159,62 @@ class PagerPageHolder(
         }
     }
 
+    // KMK -->
     /**
-     * Loads the page and processes changes to the page's status.
-     *
-     * Returns immediately if the page has no PageLoader.
-     * Otherwise, this function does not return. It will continue to process status changes until
-     * the Job is cancelled.
+     * Loads both [page] and optional [extraPage] in parallel and combines their status flows so
+     * [setImage] runs once when both pages are ready instead of racing concurrently.
      */
-    private suspend fun loadPageAndProcessStatus(pageIndex: Int) {
-        // SY -->
-        val page = if (pageIndex == 1) page else extraPage
-        page ?: return
-        // SY <--
+    private suspend fun loadPagesAndProcessStatus() {
         val loader = page.chapter.pageLoader ?: return
+        val secondaryPage = extraPage
         supervisorScope {
             launchIO {
                 loader.loadPage(page)
             }
-            page.statusFlow.collectLatest { state ->
-                when (state) {
-                    Page.State.Queue -> setQueued()
-                    Page.State.LoadPage -> setLoading()
-                    Page.State.DownloadImage -> {
-                        setDownloading()
-                        page.progressFlow.collectLatest { value ->
-                            progressIndicator?.setProgress(value)
+            if (secondaryPage != null) {
+                extraLoadJob = launchIO {
+                    loader.loadPage(secondaryPage)
+                }
+            }
+
+            if (secondaryPage == null) {
+                page.statusFlow.collectLatest { state ->
+                    when (state) {
+                        Page.State.Queue -> setQueued()
+                        Page.State.LoadPage -> setLoading()
+                        Page.State.DownloadImage -> {
+                            setDownloading()
+                            page.progressFlow.collectLatest { value ->
+                                progressIndicator?.setProgress(value)
+                            }
+                        }
+                        Page.State.Ready -> setImage()
+                        is Page.State.Error -> setError(state.error)
+                    }
+                }
+            } else {
+                combine(page.statusFlow, secondaryPage.statusFlow) { s1, s2 -> s1 to s2 }
+                    .collectLatest { (s1, s2) ->
+                        when {
+                            s1 is Page.State.Error -> setError(s1.error)
+                            s2 is Page.State.Error -> setError(s2.error)
+                            s1 == Page.State.DownloadImage || s2 == Page.State.DownloadImage -> {
+                                setDownloading()
+                                combine(page.progressFlow, secondaryPage.progressFlow) { p1, p2 ->
+                                    (p1 + p2) / 2
+                                }.collectLatest { value ->
+                                    progressIndicator?.setProgress(value)
+                                }
+                            }
+                            s1 == Page.State.Queue || s2 == Page.State.Queue -> setQueued()
+                            s1 == Page.State.LoadPage || s2 == Page.State.LoadPage -> setLoading()
+                            s1 == Page.State.Ready && s2 == Page.State.Ready -> setImage()
                         }
                     }
-                    Page.State.Ready -> setImage()
-                    is Page.State.Error -> setError(state.error)
-                }
             }
         }
     }
+    // KMK <--
 
     /**
      * Called when the page is queued.
@@ -235,23 +257,31 @@ class PagerPageHolder(
         val streamFn2 = extraPage?.stream
 
         try {
+            // KMK -->
+            var displayedPrimaryEnhancedFile: File? = null
+            var displayedSecondaryEnhancedFile: File? = null
+            // KMK <--
             val (source, isAnimated, background) = withIOContext {
                 // KMK -->
-                val primaryStream = if (readerPreferences.realCuganEnabled().get()) {
-                    currentDisplayStream(page) ?: streamFn()
-                } else {
-                    streamFn()
+                val enhanceEnabled = readerPreferences.realCuganEnabled().get()
+                val primaryCachedFile = if (enhanceEnabled) currentEnhancedFile(page) else null
+                val primaryCachedBuf = primaryCachedFile?.let(ImageEnhancementCache::readCachedImage)
+                if (primaryCachedBuf != null) {
+                    displayedPrimaryEnhancedFile = primaryCachedFile
                 }
+                val primaryStream = primaryCachedBuf?.inputStream() ?: streamFn()
                 primaryStream.buffered(16).use { source ->
                     // KMK <--
                     // SY -->
                     if (extraPage != null) {
                         // KMK -->
-                        val secondaryStream = if (readerPreferences.realCuganEnabled().get()) {
-                            currentDisplayStream(extraPage!!) ?: streamFn2?.invoke()
-                        } else {
-                            streamFn2?.invoke()
+                        val secondaryPage = extraPage!!
+                        val secondaryCachedFile = if (enhanceEnabled) currentEnhancedFile(secondaryPage) else null
+                        val secondaryCachedBuf = secondaryCachedFile?.let(ImageEnhancementCache::readCachedImage)
+                        if (secondaryCachedBuf != null) {
+                            displayedSecondaryEnhancedFile = secondaryCachedFile
                         }
+                        val secondaryStream = secondaryCachedBuf?.inputStream() ?: streamFn2?.invoke()
                         secondaryStream?.buffered(16)
                         // KMK <--
                     } else {
@@ -280,7 +310,9 @@ class PagerPageHolder(
                     Config(
                         zoomDuration = viewer.config.doubleTapAnimDuration,
                         minimumScaleType = viewer.config.imageScaleType,
-                        cropBorders = viewer.config.imageCropBorders,
+                        // KMK -->
+                        cropBorders = viewer.config.imageCropBorders && extraPage == null,
+                        // KMK <--
                         zoomStartPosition = viewer.config.imageZoomType,
                         landscapeZoom = viewer.config.landscapeZoom,
                         // KMK -->
@@ -298,8 +330,11 @@ class PagerPageHolder(
                 }
                 removeErrorLayout()
                 // KMK -->
+                markInitialEnhancedFile(displayedPrimaryEnhancedFile)
                 setTransitionTargetPage(page)
-                startExtraEnhancementWatcherIfNeeded()
+                startExtraEnhancementWatcherIfNeeded(
+                    initialState = if (displayedSecondaryEnhancedFile != null) "cached" else "raw",
+                )
                 startHalfStatusWatcherIfNeeded()
                 extraPage?.let { secondary ->
                     if (secondary.status == Page.State.Ready &&
@@ -423,7 +458,11 @@ class PagerPageHolder(
 
         // KMK -->
         return try {
-            if (readerPreferences.realCuganEnabled().get() || imageBitmap.height != imageBitmap2.height) {
+            if (
+                readerPreferences.realCuganEnabled().get() ||
+                viewer.config.imageCropBorders ||
+                imageBitmap.height != imageBitmap2.height
+            ) {
                 mergeNormalizedBitmaps(imageBitmap, imageBitmap2, isLTR, centerMargin, viewer.config.pageCanvasColor)
             } else {
                 ImageUtil.mergeBitmaps(imageBitmap, imageBitmap2, isLTR, centerMargin, viewer.config.pageCanvasColor) {
@@ -452,7 +491,14 @@ class PagerPageHolder(
 
     private fun decodeImage(imageSource: BufferedSource): Bitmap? {
         return try {
-            ImageDecoder.newInstance(imageSource.inputStream())?.decode()
+            // KMK -->
+            val decoder = ImageDecoder.newInstance(imageSource.peek().inputStream()) ?: return null
+            try {
+                decoder.decode()
+            } finally {
+                decoder.recycle()
+            }
+            // KMK <--
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e) { "Cannot decode image" }
             null
@@ -532,20 +578,24 @@ class PagerPageHolder(
     }
 
     override fun onImageLoaded() {
+        // KMK -->
+        if (!hasReceivedSelection && viewer.isSelectedHolder(this)) {
+            onPageSelected(forward = true)
+        }
+        // KMK <--
         super.onImageLoaded()
         progressIndicator?.hide()
     }
 
     // KMK -->
+    override fun getSecondaryPageIndex(): Int? = extraPage?.index
+
+    override fun getSecondaryPageVariant(): String = extraPage?.enhancementKeySuffix.orEmpty()
+
     override fun onPageSelected(forward: Boolean) {
+        hasReceivedSelection = true
         setTransitionTargetPage(page)
         super.onPageSelected(forward)
-        ImageEnhancer.reprioritizeAround(
-            pageIndex = page.index,
-            pageVariant = page.enhancementKeySuffix,
-            secondaryPageIndex = extraPage?.index,
-            secondaryPageVariant = extraPage?.enhancementKeySuffix.orEmpty(),
-        )
         ensureVisibleExtraPageEnhancement()
     }
     // KMK <--
@@ -776,11 +826,18 @@ class PagerPageHolder(
         centerMargin: Int,
         @ColorInt background: Int,
     ): BufferedSource {
-        val maxHeight = max(first.height, second.height).coerceAtLeast(1)
-        val scaledFirstW = (first.width.toDouble() * maxHeight / first.height.coerceAtLeast(1))
+        val firstRect = contentRect(first)
+        val secondRect = contentRect(second)
+        val firstW = firstRect.width().coerceAtLeast(1)
+        val firstH = firstRect.height().coerceAtLeast(1)
+        val secondW = secondRect.width().coerceAtLeast(1)
+        val secondH = secondRect.height().coerceAtLeast(1)
+
+        val maxHeight = max(firstH, secondH).coerceAtLeast(1)
+        val scaledFirstW = (firstW.toDouble() * maxHeight / firstH)
             .roundToInt()
             .coerceAtLeast(1)
-        val scaledSecondW = (second.width.toDouble() * maxHeight / second.height.coerceAtLeast(1))
+        val scaledSecondW = (secondW.toDouble() * maxHeight / secondH)
             .roundToInt()
             .coerceAtLeast(1)
         val rawTotalW = scaledFirstW + scaledSecondW + centerMargin
@@ -811,9 +868,9 @@ class PagerPageHolder(
             canvas.drawColor(background)
             val firstLeft = if (isLTR) 0 else outSecondW + outMargin
             val secondLeft = if (isLTR) outFirstW + outMargin else 0
-            canvas.drawBitmap(first, null, Rect(firstLeft, 0, firstLeft + outFirstW, outHeight), paint)
+            canvas.drawBitmap(first, firstRect, Rect(firstLeft, 0, firstLeft + outFirstW, outHeight), paint)
             updateProgress(98)
-            canvas.drawBitmap(second, null, Rect(secondLeft, 0, secondLeft + outSecondW, outHeight), paint)
+            canvas.drawBitmap(second, secondRect, Rect(secondLeft, 0, secondLeft + outSecondW, outHeight), paint)
             updateProgress(99)
 
             val output = Buffer()
@@ -825,15 +882,97 @@ class PagerPageHolder(
         }
     }
 
-    private fun startExtraEnhancementWatcherIfNeeded() {
+    private fun contentRect(bitmap: Bitmap): Rect {
+        if (!viewer.config.imageCropBorders || bitmap.width <= 4 || bitmap.height <= 4) {
+            return Rect(0, 0, bitmap.width, bitmap.height)
+        }
+        val detected = detectContentRect(bitmap)
+        // Guard against cropping away blank/minimalist pages
+        return if (detected.width() < bitmap.width / 5 || detected.height() < bitmap.height / 5) {
+            Rect(0, 0, bitmap.width, bitmap.height)
+        } else {
+            detected
+        }
+    }
+
+    private fun detectContentRect(bitmap: Bitmap): Rect {
+        val width = bitmap.width
+        val height = bitmap.height
+
+        fun colorsAreSimilar(first: Int, second: Int, tolerance: Int = 24): Boolean {
+            return kotlin.math.abs(Color.red(first) - Color.red(second)) <= tolerance &&
+                kotlin.math.abs(Color.green(first) - Color.green(second)) <= tolerance &&
+                kotlin.math.abs(Color.blue(first) - Color.blue(second)) <= tolerance
+        }
+
+        val corners = listOf(
+            bitmap.getPixel(0, 0),
+            bitmap.getPixel(width - 1, 0),
+            bitmap.getPixel(0, height - 1),
+            bitmap.getPixel(width - 1, height - 1),
+        )
+        val backgroundColor = corners.maxByOrNull { candidate ->
+            corners.count { colorsAreSimilar(candidate, it) }
+        } ?: corners.first()
+
+        val sampleStepY = max(1, height / 160)
+        val sampleStepX = max(1, width / 160)
+        val maxColumnMismatches = max(2, ((height / sampleStepY) * 0.08f).toInt())
+        val maxRowMismatches = max(2, ((width / sampleStepX) * 0.08f).toInt())
+
+        fun isBackgroundColumn(x: Int): Boolean {
+            var mismatches = 0
+            for (y in 0 until height step sampleStepY) {
+                if (!colorsAreSimilar(bitmap.getPixel(x, y), backgroundColor)) {
+                    mismatches++
+                    if (mismatches > maxColumnMismatches) return false
+                }
+            }
+            return true
+        }
+
+        fun isBackgroundRow(y: Int): Boolean {
+            var mismatches = 0
+            for (x in 0 until width step sampleStepX) {
+                if (!colorsAreSimilar(bitmap.getPixel(x, y), backgroundColor)) {
+                    mismatches++
+                    if (mismatches > maxRowMismatches) return false
+                }
+            }
+            return true
+        }
+
+        var left = 0
+        while (left < width - 1 && isBackgroundColumn(left)) left++
+        var right = width - 1
+        while (right > left && isBackgroundColumn(right)) right--
+        var top = 0
+        while (top < height - 1 && isBackgroundRow(top)) top++
+        var bottom = height - 1
+        while (bottom > top && isBackgroundRow(bottom)) bottom--
+
+        return Rect(left, top, right + 1, bottom + 1)
+    }
+
+    private fun startExtraEnhancementWatcherIfNeeded(initialState: String? = null) {
         val targetPage = extraPage ?: return
         if (!readerPreferences.realCuganEnabled().get()) return
-        if (extraEnhancementWatchJob?.isActive == true) return
+        if (extraEnhancementWatchJob?.isActive == true) {
+            if (initialState != null) extraEnhancementState = initialState
+            return
+        }
 
         extraEnhancementWatchJob?.cancel()
         extraEnhancementWatchJob = scope.launch {
             val key = enhancementCacheKey(targetPage) ?: return@launch
-            extraEnhancementState = withIOContext { currentEnhancementState(targetPage) }
+            extraEnhancementState = initialState ?: withIOContext { currentEnhancementState(targetPage) }
+            // Catch a cache write that completed between initial render and watcher startup
+            if (extraEnhancementState != "cached" && withIOContext { currentEnhancementState(targetPage) } == "cached") {
+                extraEnhancementState = "cached"
+                if (page.status == Page.State.Ready && targetPage.status == Page.State.Ready) {
+                    runCatching { smoothRefreshCombinedDisplay() }
+                }
+            }
             ImageEnhancementCache.events.collect { event ->
                 if (!event.affects(key.mangaId, key.chapterId, key.pageIndex, key.configHash, key.pageVariant)) {
                     return@collect

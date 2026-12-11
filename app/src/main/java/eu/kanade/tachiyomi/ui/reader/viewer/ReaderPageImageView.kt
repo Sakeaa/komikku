@@ -357,10 +357,17 @@ open class ReaderPageImageView @JvmOverloads constructor(
         val mId = readerPage?.chapter?.chapter?.manga_id ?: mangaId
         val cId = readerPage?.chapter?.chapter?.id ?: chapterId
         val pIdx = readerPage?.index ?: pageIndex
+        val secondaryIdx = getSecondaryPageIndex()
+        val secondaryVariant = getSecondaryPageVariant()
 
         if (controlsCurrentPageSelection && pIdx >= 0) {
             currentGlobalPageIndex = pIdx
-            ImageEnhancer.reprioritizeAround(pIdx, enhancementVariant())
+            ImageEnhancer.reprioritizeAround(
+                pageIndex = pIdx,
+                pageVariant = enhancementVariant(),
+                secondaryPageIndex = secondaryIdx,
+                secondaryPageVariant = secondaryVariant,
+            )
         }
         if (hasDisplayedImage) notifyVisibleImageDisplayed()
 
@@ -370,8 +377,10 @@ open class ReaderPageImageView @JvmOverloads constructor(
                 val configHash = ImageEnhancementCache.getConfigHash(readerPreferences)
                 startEnhancementPolling(mId, cId, pIdx, configHash)
             }
-            ImageEnhancer.cancelRequestsLessThan(context.applicationContext, mId, cId, pIdx)
-            ImageEnhancer.cancelRequestsGreaterThan(context.applicationContext, mId, cId, pIdx + preloadSize)
+            val minKeepIdx = (pIdx - 2).coerceAtLeast(0)
+            val maxKeepIdx = maxOf(pIdx, secondaryIdx ?: pIdx) + preloadSize
+            ImageEnhancer.cancelRequestsLessThan(context.applicationContext, mId, cId, minKeepIdx)
+            ImageEnhancer.cancelRequestsGreaterThan(context.applicationContext, mId, cId, maxKeepIdx)
         }
 
         val readySwapView = processedSwapView?.takeIf { it.isReady }
@@ -834,6 +843,17 @@ open class ReaderPageImageView @JvmOverloads constructor(
     }
 
     // KMK -->
+    protected open fun getSecondaryPageIndex(): Int? = null
+
+    protected open fun getSecondaryPageVariant(): String = ""
+
+    protected fun markInitialEnhancedFile(file: File?) {
+        if (file == null) return
+        currentCachedFile = file
+        currentLoadedUri = file.toURI().toString()
+        updateStatus(context.getString(R.string.reader_status_processed))
+    }
+
     private fun SubsamplingScaleImageView.setImageWithCurrentCrop(source: ImageSource) {
         setCropBorders(config?.cropBorders == true)
         setImage(source)
